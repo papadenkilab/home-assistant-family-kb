@@ -74,7 +74,7 @@ SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[A-Fa-f0-9]
 # executables, installers or shell scripts.
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 # Keep in sync with config.yaml version (checked by tests).
-ADDON_VERSION = "1.0.7"
+ADDON_VERSION = "1.0.8"
 ALLOWED_ATTACHMENT_EXTS = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".py", ".js", ".ts",
     ".css", ".html", ".xml", ".yaml", ".yml", ".toml", ".ini",
@@ -531,13 +531,40 @@ class KB:
         self._activity(actor, "judge", f"失効: {record_id} 理由: {reason}", record_id=record_id)
         self.db.commit()
 
-    def search(self, key, query, category=None, include_deprecated=False, limit=20):
+    def search(self, key, query="", category=None, include_deprecated=False,
+               limit=20, tags=None):
+        """Search approved records.
+
+        query may be empty/omitted: then category/tags filters apply on
+        their own, and with no conditions at all the most recently
+        updated records are returned (limit applies). tags accepts a
+        string ("a,b") or a list (["a", "b"]); each tag must match a
+        whole comma-separated tag token exactly, and multiple tags are
+        ANDed.
+        """
         self.auth(key, "kb:read")
+        if query is None:
+            query = ""
+        if not isinstance(query, str):
+            raise KBError("400: query は文字列で指定してください")
+        if category is not None and not isinstance(category, str):
+            raise KBError("400: category は文字列で指定してください")
+        tag_list = []
+        if tags is not None:
+            items = tags if isinstance(tags, (list, tuple)) else [tags]
+            for item in items:
+                if not isinstance(item, str):
+                    raise KBError("400: tags は文字列または文字列の配列で指定してください")
+                tag_list += [t for t in re.split(r"[,、\s]+", item.strip()) if t]
         terms = [t for t in re.split(r"\s+", query.strip()) if t]
         where = ["r.status='approved'"] if not include_deprecated else ["1=1"]
         params = []
         if category:
             where.append("r.category=?"); params.append(category)
+        for tag in tag_list:
+            esc = tag.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where.append("(',' || REPLACE(r.tags, ' ', '') || ',') LIKE ? ESCAPE '\\'")
+            params.append(f"%,{esc},%")
         base = ("SELECT r.id, r.title, r.category, r.tags, r.status, r.updated_at,"
                 " v.summary_1line FROM records r JOIN revisions v ON v.id=r.current_revision_id")
         if terms and all(len(t) >= 3 for t in terms):
@@ -546,7 +573,7 @@ class KB:
                    + " AND ".join(where) + " ORDER BY r.updated_at DESC LIMIT ?")
             rows = self.db.execute(sql, [match] + params + [limit]).fetchall()
             method = "fts5-trigram"
-        else:
+        elif terms:
             # 2文字語など trigram が効かない場合はLIKE部分一致へフォールバック
             score_parts, score_params = [], []
             for t in terms:
@@ -560,6 +587,12 @@ class KB:
                    + " ORDER BY (" + " + ".join(score_parts) + ") DESC, r.updated_at DESC LIMIT ?")
             rows = self.db.execute(sql, params + score_params + [limit]).fetchall()
             method = "like-fallback"
+        else:
+            # queryなし: category/tags絞り込みのみ、条件なしなら最新順
+            sql = (base + " WHERE " + " AND ".join(where)
+                   + " ORDER BY r.updated_at DESC LIMIT ?")
+            rows = self.db.execute(sql, params + [limit]).fetchall()
+            method = "filter" if (category or tag_list) else "recent"
         return {"method": method, "node": self.node_id,
                 "results": [dict(r) for r in rows]}
 

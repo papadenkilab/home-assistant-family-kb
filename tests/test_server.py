@@ -846,6 +846,44 @@ class FamilyKBTest(unittest.TestCase):
         for key in ("integration", "tools", "familypod"):
             self.assertTrue(versions[key])
 
+    def test_14_search_empty_query_and_tags(self):
+        # empty/omitted query: category-only filter, no 502/500
+        for payload in ({"category": "方法"}, {"query": "", "category": "方法"},
+                        {"query": None, "category": "方法"}):
+            code, res = self.api("kb_search", payload, self.key_a)
+            self.assertEqual(code, 200, res)
+            self.assertEqual(res["method"], "filter")
+            self.assertTrue(res["results"])
+            self.assertTrue(all(r["category"] == "方法" for r in res["results"]))
+        # no conditions at all: most recent first, limit applies
+        code, res = self.api("kb_search", {"limit": 2}, self.key_a)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["method"], "recent")
+        self.assertEqual(len(res["results"]), 2)
+        # tags: string and list, exact token match, ANDed
+        for tags in ("Discord", ["Discord"], "Discord,投稿", ["Discord", "投稿"]):
+            code, res = self.api("kb_search", {"tags": tags}, self.key_a)
+            self.assertEqual(code, 200, res)
+            self.assertEqual([r["title"] for r in res["results"]],
+                             ["Posting rules"], tags)
+        # partial tag does not match; unknown tag is 0 results, not an error
+        for tags in ("Disc", "存在しないタグ", ["Discord", "記憶整理"]):
+            code, res = self.api("kb_search", {"tags": tags}, self.key_a)
+            self.assertEqual(code, 200, res)
+            self.assertEqual(res["results"], [], tags)
+        # tags combine with query and category
+        code, res = self.api("kb_search",
+                             {"query": "投稿", "tags": ["Discord"]}, self.key_a)
+        self.assertEqual([r["title"] for r in res["results"]], ["Posting rules"])
+        code, res = self.api("kb_search",
+                             {"category": "方法", "tags": "Discord"}, self.key_a)
+        self.assertEqual(res["results"], [])
+        # bad types are a clear 400, never 502
+        for payload in ({"query": 123}, {"tags": [123]}, {"category": ["方法"]}):
+            code, res = self.api("kb_search", payload, self.key_a)
+            self.assertEqual(code, 400, res)
+            self.assertIn("400", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

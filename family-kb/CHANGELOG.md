@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.8
+
+- `kb_search` fixes found by family search testing: an empty or omitted
+  `query` no longer fails (it previously dropped the connection, which
+  the integration surfaced as 502 "add-on unreachable"). With only
+  `category`/`tags` it filters by those; with no conditions it returns
+  the most recently updated records up to `limit`.
+- `kb_search` now honours `tags` (string `"a,b"` or list `["a","b"]`):
+  each tag must match a whole comma-separated tag token exactly, and
+  multiple tags are ANDed.
+- Unexpected server errors now return a JSON 500 with the reason
+  instead of dropping the connection.
+
 ## 1.0.7
 
 - `kb_status` now reports the add-on `version`, so clients can tell

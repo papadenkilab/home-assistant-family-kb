@@ -130,7 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             if op == "kb_search":
                 return kb.search(key, data.get("query", ""), data.get("category"),
                                  bool(data.get("include_deprecated")),
-                                 min(int(data.get("limit", 20)), 50))
+                                 min(int(data.get("limit", 20)), 50),
+                                 tags=data.get("tags"))
             if op == "kb_get":
                 return kb.get_record(key, data["id"])
             if op == "kb_list_recent":
@@ -223,6 +224,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(err_status(msg), {"error": msg})
         except (ValueError, KeyError) as e:
             self.send_json(400, {"error": f"400: 入力が不正です ({e})"})
+        except Exception as e:  # never drop the connection silently
+            self.send_json(500, {"error": f"500: サーバー内部エラー ({type(e).__name__}: {e})"})
 
     def do_GET(self):
         parsed = urlparse(self.path)
