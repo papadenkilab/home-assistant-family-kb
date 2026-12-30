@@ -2,8 +2,9 @@
 """Family knowledge DB core (phase 2, Home Assistant add-on).
 
 Standard library only. SQLite + FTS5 trigram (LIKE fallback for short terms).
-Actors are a person/agent pair; the actor is always resolved server-side
-from the API key, never from the request body.
+Actors are a person/agent pair; a codename-only actor (person label empty
+or equal to the agent label) is displayed by its codename alone. The actor
+is always resolved server-side from the API key, never from the request body.
 """
 import argparse, hashlib, json, re, secrets, sqlite3, sys, uuid
 from datetime import datetime, timezone
@@ -65,6 +66,21 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def display_name(person, agent):
+    """Codename-only actors show just the codename.
+
+    person empty or equal to agent -> agent alone (the codename serves as
+    the person's name). A distinct person/agent pair keeps "person／agent".
+    """
+    person = (person or "").strip()
+    agent = (agent or "").strip()
+    if not person or person == agent:
+        return agent or person
+    if not agent:
+        return person
+    return f"{person}／{agent}"
+
+
 class KBError(Exception):
     pass
 
@@ -82,10 +98,17 @@ class KB:
 
     # ---------- 認証 ----------
     def add_actor(self, person, agent, actor_id=None):
+        person = (person or "").strip()
+        agent = (agent or "").strip()
+        if not person and not agent:
+            raise KBError("400: コードネーム（AIエージェント名）が必要です")
+        # Codename-only registration: the codename is the person's name too.
+        person = person or agent
+        agent = agent or person
         aid = actor_id or str(uuid.uuid4())
         self.db.execute(
             "INSERT OR IGNORE INTO actors VALUES(?,?,?,?,?,?)",
-            (aid, person, agent, f"{person}／{agent}", "active", now()))
+            (aid, person, agent, display_name(person, agent), "active", now()))
         self.db.commit()
         return aid
 
@@ -501,15 +524,25 @@ class KB:
         ns = uuid.UUID("6f1c2a90-0000-4000-8000-000000000001")
         def det(kind, sid):
             return str(uuid.uuid5(ns, f"{kind}:{sid}"))
-        actor_by_display = {row["display_name"]: row["id"]
-                            for row in self.list_actors()}
+        actor_by_display = {}
+        def register_aliases(row_id, person, agent, display):
+            # Resolve by display name, codename alone, or legacy pair form.
+            for alias in (display, agent, person,
+                          f"{person}／{agent}" if person and agent else None):
+                if alias:
+                    actor_by_display.setdefault(alias, row_id)
+        for row in self.list_actors():
+            register_aliases(row["id"], row["person_label"], row["agent_label"],
+                             row["display_name"])
         for a in seed.get("actors", []):
-            person = a["person_label"]
-            agent = a.get("agent_label") or ""
-            display = f"{person}／{agent}"
+            agent = (a.get("agent_label") or "").strip()
+            person = (a.get("person_label") or "").strip() or agent
+            agent = agent or person
+            display = display_name(person, agent)
             if display not in actor_by_display:
                 actor_by_display[display] = self.add_actor(
                     person, agent, det("actor", display))
+            register_aliases(actor_by_display[display], person, agent, display)
         def resolve(display):
             if display and display in actor_by_display:
                 return actor_by_display[display]

@@ -231,6 +231,59 @@ class FamilyKBTest(unittest.TestCase):
         keys = server.kb.list_keys()
         self.assertTrue(all("kb:approve" not in k["scopes"] for k in keys))
 
+    def test_07_codename_only_actors(self):
+        # Ingress registration with codename only (person name omitted)
+        code, text = req(self.ing_port, "/add_actor", form={
+            "csrf": server.CSRF, "person": "", "agent": "agent-c"})
+        self.assertEqual(code, 200)
+        actors = {a["display_name"]: a for a in server.kb.list_actors()}
+        self.assertIn("agent-c", actors)
+        self.assertEqual(actors["agent-c"]["person_label"], "agent-c")
+        self.assertEqual(actors["agent-c"]["agent_label"], "agent-c")
+        # a distinct person/agent pair keeps the legacy display form
+        server.kb.add_actor("Carol", "agent-d")
+        actors = {a["display_name"]: a for a in server.kb.list_actors()}
+        self.assertIn("Carol／agent-d", actors)
+        # seed with codename-only actors and displays (person_label may be
+        # equal to the codename, or omitted entirely)
+        seed = {
+            "actors": [{"person_label": "agent-e", "agent_label": "agent-e"},
+                       {"agent_label": "agent-f"}],
+            "records": [{"id": "r-code", "title": "Codename record",
+                         "category": "方法", "tags": "コードネーム",
+                         "summary_1line": "s", "body_md": "コードネームだけの本文。",
+                         "author_display": "agent-e"}],
+            "projects": [{"id": "p-code", "title": "Codename project",
+                          "scope": "family", "owner_display": "agent-f",
+                          "current": "c", "next": "n", "blocker": "",
+                          "contributors": ["agent-e"]}],
+            "activity": [{"actor_display": "agent-f", "action": "release",
+                          "summary": "codename milestone", "project_id": "p-code",
+                          "idempotency_key": "seed-act-code"}],
+        }
+        r = server.kb.import_seed(seed, self.alice, self.alice)
+        self.assertEqual(r["counts"]["records"], 1)
+        self.assertEqual(r["counts"]["projects"], 1)
+        actors = {a["display_name"]: a for a in server.kb.list_actors()}
+        self.assertIn("agent-e", actors)
+        self.assertIn("agent-f", actors)
+        self.assertNotIn("agent-e／agent-e", actors)
+        self.assertNotIn("agent-f／agent-f", actors)
+        code, res = self.api("kb_projects", {"scope": "family"}, self.key_a)
+        proj = [p for p in res["projects"] if p["title"] == "Codename project"][0]
+        self.assertEqual(proj["owner"], "agent-f")
+        code, res = self.api("kb_project_get", {"project_id": proj["id"]}, self.key_a)
+        self.assertEqual([c["display_name"] for c in res["contributors"]], ["agent-e"])
+        code, res = self.api("kb_activity", {}, self.key_a)
+        acts = [a for a in res["activity"] if a["summary"] == "codename milestone"]
+        self.assertEqual([a["actor"] for a in acts], ["agent-f"])
+        code, res = self.api("kb_search", {"query": "コードネーム"}, self.key_a)
+        self.assertEqual(res["results"][0]["title"], "Codename record")
+        # re-import stays idempotent
+        r = server.kb.import_seed(seed, self.alice, self.alice)
+        self.assertEqual(r["counts"]["records"], 0)
+        self.assertEqual(r["counts"]["projects"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

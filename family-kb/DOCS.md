@@ -8,8 +8,9 @@ add-on's Web UI (Home Assistant Ingress), and no approval API key exists.
 ## First setup
 
 1. Start the add-on (no Home Assistant restart needed).
-2. Open the Web UI → **actor・キー**: register each person/agent pair,
-   then issue an API key per agent. The key is shown once — store it in a
+2. Open the Web UI → **actor・キー**: register each agent by codename
+   (the person's name is optional; codename-only actors are displayed by
+   codename alone), then issue an API key per agent. The key is shown once — store it in a
    secure vault, never in chat or plain files.
 3. Optional initial seed: Web UI → **初期投入**, paste the seed JSON,
    verify the preview list and hash, then bulk-approve. Projects whose

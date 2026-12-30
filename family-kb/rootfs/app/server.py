@@ -47,7 +47,7 @@ def err_status(msg):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "FamilyKB/1.0.0"
+    server_version = "FamilyKB/1.0.1"
 
     def log_message(self, fmt, *args):  # never log keys or bodies
         print(f"{self.command} {urlparse(self.path).path} {args[1] if len(args) > 1 else ''}",
@@ -255,10 +255,14 @@ class Handler(BaseHTTPRequestHandler):
                     krows += (f"<tr><td>{html.escape(k['actor'])}</td>"
                               f"<td>{html.escape(k['scopes'])}</td><td>{state}</td>"
                               f"<td>{html.escape(k['created_at'][:10])}</td><td>{btn}</td></tr>")
-                body = (f"<h2>actor登録</h2><form method='post' action='add_actor'>"
+                body = (f"<h2>actor登録</h2>"
+                        f"<p>コードネームだけでも登録できます（表示名はコードネームのみ）。"
+                        f"人の名前を入れた場合のみ「人／コードネーム」で表示されます。</p>"
+                        f"<form method='post' action='add_actor'>"
                         f"<input type='hidden' name='csrf' value='{CSRF}'>"
-                        f"<label>人 <input name='person' required></label> "
-                        f"<label>AIエージェント <input name='agent' required></label> "
+                        f"<label>コードネーム（AIエージェント） "
+                        f"<input name='agent' required></label> "
+                        f"<label>人（任意） <input name='person'></label> "
                         f"<button>登録</button></form>"
                         f"<table><tr><th>表示名</th><th>状態</th></tr>{arows}</table>"
                         f"<h2>APIキー発行</h2><p>発行できるのは kb:read / kb:propose / "
