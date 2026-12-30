@@ -612,6 +612,52 @@ class FamilyKBTest(unittest.TestCase):
         with self.assertRaises(Exception):
             kb.delete_project_as(self.alice, doomed, "again")
 
+    def test_11_ingress_ui_smoke(self):
+        # Every Ingress page renders with the design tokens, sidebar nav
+        # and inline SVG icons; no JavaScript and no external assets, so
+        # the CSP (default-src 'none') is unchanged.
+        for path in ("/", "/records", "/projects", "/activity",
+                     "/actors", "/seed"):
+            code, text = req(self.ing_port, path)
+            self.assertEqual(code, 200, (path, text[:200]))
+            self.assertIn("--background", text, path)
+            self.assertIn("prefers-color-scheme:dark", text, path)
+            self.assertIn("<aside>", text, path)
+            self.assertIn("<svg", text, path)
+            self.assertNotIn("<script", text, path)
+            self.assertNotIn("http://", text, path)
+            self.assertNotIn("https://", text, path)
+        # project cards: badges, participant avatars, search/filter
+        code, text = req(self.ing_port, "/projects")
+        self.assertIn("class='grid'", text)
+        self.assertIn("class='badge", text)
+        self.assertIn("class='avatar'", text)
+        self.assertIn("参加者", text)
+        code, text = req(self.ing_port, "/projects?q=Merge%20target")
+        self.assertIn("Merge target", text)
+        code, text = req(self.ing_port, "/projects?q=no-such-project-xyz")
+        self.assertIn("該当するプロジェクトはありません", text)
+        code, text = req(self.ing_port, "/projects?scope=personal_shared")
+        self.assertEqual(code, 200, text)
+        # knowledge list + search
+        code, text = req(self.ing_port, "/records")
+        self.assertIn("知識", text)
+        code, text = req(self.ing_port, "/records?q=no-such-record-xyz")
+        self.assertIn("該当する知識レコードはありません", text)
+        # activity timeline + search
+        code, text = req(self.ing_port, "/activity")
+        self.assertIn("class='timeline'", text)
+        # destructive actions stay behind a confirmation disclosure
+        code, text = req(self.ing_port, "/projects")
+        self.assertIn("details class='danger'", text)
+        self.assertIn("name='confirm'", text)
+        # CSP header is unchanged (checked on a raw response)
+        r = urllib.request.Request(f"http://127.0.0.1:{self.ing_port}/")
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            csp = resp.headers.get("Content-Security-Policy", "")
+        self.assertIn("default-src 'none'", csp)
+        self.assertNotIn("script-src", csp)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

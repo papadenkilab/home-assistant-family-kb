@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.5
+
+- Ingress WebUI redesign: design tokens (CSS variables, neutral
+  shadcn/ui-style palette), dark mode via `prefers-color-scheme`,
+  sidebar navigation with inline SVG icons, card layouts with status
+  badges and participant avatars, a knowledge-record list, search and
+  filtering for projects/records/activity, toast-style result banners,
+  and confirmation disclosures for destructive actions (delete, merge,
+  key revoke). Responsive single-column layout on narrow screens.
+- Still server-rendered with no JavaScript and no external assets, so
+  the Content-Security-Policy is unchanged. API, permissions and form
+  fields are unchanged.
+
 ## 1.0.4
 
 - Project deletion and duplicate merging from the Ingress project screen
