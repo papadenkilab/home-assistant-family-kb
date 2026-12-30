@@ -45,7 +45,7 @@ is ignored.
 | `kb_activity` | kb:read | who did what |
 | `kb_status` | kb:read | counts, pending, stale projects |
 | `kb_propose` | kb:propose | `idempotency_key` required |
-| `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection |
+| `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection; `owner_actor_id` / `owner_display` hands ownership over (current owner only) |
 | `kb_activity_add` | kb:report | `idempotency_key` required |
 | `kb_approve` / `kb_reject` / `kb_proposals_pending` | — | always 403; approval is Ingress-only, no approve key is issued |
 | `kb_sync_*` | — | 501 until the replica phase |

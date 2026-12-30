@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.2
+
+- Owner correction: re-importing a seed now updates an existing project's
+  owner when the seed `owner_display` resolves to a different actor (a
+  late-confirmed owner). An unresolved/null seed owner leaves the current
+  owner untouched, and re-importing the same seed stays idempotent.
+- `kb_project_upsert` accepts `owner_actor_id` / `owner_display` on update.
+  Only the current owner can hand ownership over; contributors keep
+  progress-update rights but cannot take a project over. Owner changes are
+  recorded in the activity and change logs.
+
 ## 1.0.1
 
 - Codename-only actors: register an agent by codename alone (person name

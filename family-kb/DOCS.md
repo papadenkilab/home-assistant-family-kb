@@ -15,6 +15,8 @@ add-on's Web UI (Home Assistant Ingress), and no approval API key exists.
 3. Optional initial seed: Web UI → **初期投入**, paste the seed JSON,
    verify the preview list and hash, then bulk-approve. Projects whose
    owner is unconfirmed are registered under the chosen default owner.
+   Re-importing an updated seed corrects the owner of existing projects
+   when the seed owner resolves to a different actor.
 4. Agents call `POST http://<ha-host>:8768/api/kb_search` etc. with
    `Authorization: Bearer <key>`. Keep port 8768 on LAN/VPN only.
 

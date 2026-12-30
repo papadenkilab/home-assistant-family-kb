@@ -284,6 +284,92 @@ class FamilyKBTest(unittest.TestCase):
         self.assertEqual(r["counts"]["records"], 0)
         self.assertEqual(r["counts"]["projects"], 0)
 
+    def test_08_owner_correction(self):
+        def project(title):
+            code, res = self.api("kb_projects", {"scope": "family"}, self.key_a)
+            return [p for p in res["projects"] if p["title"] == title][0]
+
+        # old seed: owner unconfirmed -> registered under the default owner
+        old_seed = {
+            "actors": [{"agent_label": "agent-g"}],
+            "records": [], "activity": [],
+            "projects": [{"id": "p-owner", "title": "Owner project",
+                          "scope": "family", "owner_display": None,
+                          "current": "c", "next": "n", "blocker": "",
+                          "contributors": ["Bob／agent-b"]}],
+        }
+        r = server.kb.import_seed(old_seed, self.alice, self.alice)
+        self.assertEqual(r["counts"]["projects"], 1)
+        proj = project("Owner project")
+        self.assertEqual(proj["owner"], "Alice／agent-a")
+        rev_before = proj["revision_no"]
+        # new seed with the late-confirmed owner fixes it on re-import
+        new_seed = json.loads(json.dumps(old_seed))
+        new_seed["projects"][0]["owner_display"] = "agent-g"
+        r = server.kb.import_seed(new_seed, self.alice, self.alice)
+        self.assertEqual(r["counts"]["projects"], 0)
+        self.assertEqual(r["counts"]["owner_updated"], 1)
+        proj = project("Owner project")
+        self.assertEqual(proj["owner"], "agent-g")
+        self.assertEqual(proj["revision_no"], rev_before + 1)
+        code, res = self.api("kb_activity", {"project_id": proj["id"]}, self.key_a)
+        self.assertTrue(any("owner変更（seed再投入）" in a["summary"]
+                            and "agent-g" in a["summary"] for a in res["activity"]))
+        # re-importing the same seed is idempotent (no revision bump)
+        r = server.kb.import_seed(new_seed, self.alice, self.alice)
+        self.assertEqual(r["counts"]["owner_updated"], 0)
+        self.assertEqual(project("Owner project")["revision_no"], rev_before + 1)
+        # null / unresolved seed owners never touch the current owner
+        for disp in (None, "no-such-actor"):
+            s = json.loads(json.dumps(old_seed))
+            s["projects"][0]["owner_display"] = disp
+            r = server.kb.import_seed(s, self.alice, self.alice)
+            self.assertEqual(r["counts"]["owner_updated"], 0)
+            self.assertEqual(project("Owner project")["owner"], "agent-g")
+
+        # project_upsert owner handover: contributor cannot take over,
+        # an unrelated actor cannot update at all, the owner can hand over
+        actors = {a["display_name"]: a for a in server.kb.list_actors()}
+        key_g = server.kb.issue_key(actors["agent-g"]["id"],
+                                    ["kb:read", "kb:report"])
+        agent_h = server.kb.add_actor("", "agent-h")
+        key_h = server.kb.issue_key(agent_h, ["kb:read", "kb:report"])
+        proj = project("Owner project")
+        base = {"title": "Owner project", "scope": "family", "current": "c2",
+                "project_id": proj["id"], "base_revision_no": proj["revision_no"]}
+        code, res = self.api("kb_project_upsert",
+                             dict(base, owner_display="Bob／agent-b"), self.key_b)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_project_upsert",
+                             dict(base, owner_display="agent-h"), key_h)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_project_upsert",
+                             dict(base, owner_display="no-such-actor"), key_g)
+        self.assertEqual(code, 400, res)
+        # stale base revision still conflicts, even for the owner
+        code, res = self.api("kb_project_upsert",
+                             dict(base, base_revision_no=proj["revision_no"] - 1,
+                                  owner_actor_id=self.alice), key_g)
+        self.assertEqual(code, 409, res)
+        self.assertEqual(project("Owner project")["owner"], "agent-g")
+        # the current owner hands over by actor id
+        code, res = self.api("kb_project_upsert",
+                             dict(base, owner_actor_id=self.alice), key_g)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["owner_actor_id"], self.alice)
+        proj = project("Owner project")
+        self.assertEqual(proj["owner"], "Alice／agent-a")
+        code, res = self.api("kb_activity", {"project_id": proj["id"]}, self.key_a)
+        self.assertTrue(any("owner変更: agent-g→Alice／agent-a" in a["summary"]
+                            for a in res["activity"]))
+        # naming the same owner again is a plain progress update
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Owner project", "scope": "family",
+                              "current": "c3", "project_id": proj["id"],
+                              "base_revision_no": proj["revision_no"],
+                              "owner_display": "agent-a"}, self.key_a)
+        self.assertEqual(code, 200, res)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

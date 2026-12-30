@@ -296,24 +296,68 @@ class KB:
             raise KBError("レコードが見つかりません")
         return dict(row)
 
+    def _actor_display(self, actor_id):
+        row = self.db.execute("SELECT display_name FROM actors WHERE id=?",
+                              (actor_id,)).fetchone()
+        return row["display_name"] if row else actor_id
+
+    def _resolve_actor_ref(self, owner_actor_id=None, owner_display=None):
+        """Resolve an owner reference (actor id and/or display/codename).
+
+        Returns the actor id, or None when neither form was given. A given
+        but unknown or ambiguous reference is a 400, never silently ignored.
+        """
+        by_id = None
+        if owner_actor_id:
+            row = self.db.execute("SELECT id FROM actors WHERE id=?",
+                                  (owner_actor_id,)).fetchone()
+            if not row:
+                raise KBError("400: owner_actor_id のactorが見つかりません")
+            by_id = row["id"]
+        by_display = None
+        if owner_display:
+            rows = self.db.execute(
+                "SELECT id FROM actors WHERE display_name=? OR agent_label=?"
+                " OR person_label=?",
+                (owner_display, owner_display, owner_display)).fetchall()
+            ids = {r["id"] for r in rows}
+            if not ids:
+                raise KBError("400: owner_display のactorが見つかりません")
+            if len(ids) > 1:
+                raise KBError("400: owner_display が複数のactorに一致します")
+            by_display = ids.pop()
+        if by_id and by_display and by_id != by_display:
+            raise KBError("400: owner_actor_id と owner_display が一致しません")
+        return by_id or by_display
+
     # ---------- プロジェクトと進捗 ----------
     def project_upsert(self, key, title, scope, status="active", current="", next_="",
                        blocker="", project_id=None, base_revision_no=None,
-                       deliverable_url=None, deliverable_summary=None, owner_actor_id=None):
+                       deliverable_url=None, deliverable_summary=None, owner_actor_id=None,
+                       owner_display=None):
         actor = self.auth(key, "kb:report")
+        new_owner = self._resolve_actor_ref(owner_actor_id, owner_display)
         if project_id is None:
             pid = str(uuid.uuid4())
             self.db.execute(
                 "INSERT INTO projects(id,title,scope,owner_actor_id,status,current,next,blocker,"
                 "deliverable_url,deliverable_summary,created_at,updated_by,updated_at)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (pid, title, scope, owner_actor_id or actor, status, current, next_, blocker,
+                (pid, title, scope, new_owner or actor, status, current, next_, blocker,
                  deliverable_url, deliverable_summary, now(), actor, now()))
             self._activity(actor, "progress", f"プロジェクト登録: {title}（{scope}）", pid)
-            self._log_change("project", pid, "upsert", {"title": title, "scope": scope, "revision_no": 1})
+            self._log_change("project", pid, "upsert",
+                             {"title": title, "scope": scope, "revision_no": 1,
+                              "owner_actor_id": new_owner or actor})
             self.db.commit()
-            return {"project_id": pid, "revision_no": 1}
+            return {"project_id": pid, "revision_no": 1,
+                    "owner_actor_id": new_owner or actor}
         p = self._can_write_project(actor, project_id)
+        owner_change = new_owner is not None and new_owner != p["owner_actor_id"]
+        if owner_change and actor != p["owner_actor_id"]:
+            # Contributors may update progress, but only the current owner
+            # can hand ownership over (nobody can take a project over).
+            raise KBError("403: owner変更は現在のownerのみ行えます")
         if base_revision_no is not None and base_revision_no != p["revision_no"]:
             self._activity(actor, "correct",
                            f"進捗競合: {p['title']} base={base_revision_no} current={p['revision_no']}のため未適用",
@@ -323,16 +367,23 @@ class KB:
         new_rev = p["revision_no"] + 1
         self.db.execute(
             "UPDATE projects SET title=?, scope=?, status=?, current=?, next=?, blocker=?,"
-            " deliverable_url=?, deliverable_summary=?, revision_no=?, updated_by=?, updated_at=?"
-            " WHERE id=?",
+            " deliverable_url=?, deliverable_summary=?, owner_actor_id=?, revision_no=?,"
+            " updated_by=?, updated_at=? WHERE id=?",
             (title, scope, status, current, next_, blocker, deliverable_url,
-             deliverable_summary, new_rev, actor, now(), project_id))
-        self._activity(actor, "progress",
-                       f"進捗更新: {title} 現在={current} 次={next_}" + (f" ブロッカー={blocker}" if blocker else ""),
-                       project_id)
-        self._log_change("project", project_id, "upsert", {"title": title, "revision_no": new_rev})
+             deliverable_summary, new_owner or p["owner_actor_id"], new_rev, actor, now(),
+             project_id))
+        summary = (f"進捗更新: {title} 現在={current} 次={next_}"
+                   + (f" ブロッカー={blocker}" if blocker else ""))
+        if owner_change:
+            summary += (f" owner変更: {self._actor_display(p['owner_actor_id'])}"
+                        f"→{self._actor_display(new_owner)}")
+        self._activity(actor, "progress", summary, project_id)
+        self._log_change("project", project_id, "upsert",
+                         {"title": title, "revision_no": new_rev,
+                          "owner_actor_id": new_owner or p["owner_actor_id"]})
         self.db.commit()
-        return {"project_id": project_id, "revision_no": new_rev}
+        return {"project_id": project_id, "revision_no": new_rev,
+                "owner_actor_id": new_owner or p["owner_actor_id"]}
 
     def add_contributor(self, key, project_id, actor_id, role="contributor"):
         actor = self.auth(key, "kb:report")
@@ -548,15 +599,38 @@ class KB:
                 return actor_by_display[display]
             return None
         counts = {"actors": len(seed.get("actors", [])), "records": 0,
-                  "projects": 0, "activity": 0, "skipped": 0}
+                  "projects": 0, "activity": 0, "skipped": 0, "owner_updated": 0}
         project_ids = {}
         for pr in seed.get("projects", []):
             pid = det("project", pr["id"])
             project_ids[pr["id"]] = pid
-            owner = resolve(pr.get("owner_display")) or default_owner_actor_id or approver_actor_id
-            exists = self.db.execute("SELECT id FROM projects WHERE id=?", (pid,)).fetchone()
+            seed_owner = resolve(pr.get("owner_display"))
+            owner = seed_owner or default_owner_actor_id or approver_actor_id
+            exists = self.db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
             if exists:
                 counts["skipped"] += 1
+                # Re-import fixes a late-confirmed owner: only when the seed
+                # owner resolves and actually differs, so re-importing the
+                # same seed stays idempotent (no revision bump, no log spam).
+                # An unresolved/null seed owner never touches the current one.
+                if seed_owner and seed_owner != exists["owner_actor_id"]:
+                    new_rev = exists["revision_no"] + 1
+                    self.db.execute(
+                        "UPDATE projects SET owner_actor_id=?, revision_no=?,"
+                        " updated_by=?, updated_at=? WHERE id=?",
+                        (seed_owner, new_rev, approver_actor_id, now(), pid))
+                    self._activity(
+                        approver_actor_id, "correct",
+                        f"owner変更（seed再投入）: {exists['title']}"
+                        f" {self._actor_display(exists['owner_actor_id'])}"
+                        f"→{self._actor_display(seed_owner)}", pid)
+                    self._log_change(
+                        "project", pid, "upsert",
+                        {"title": exists["title"], "revision_no": new_rev,
+                         "owner_actor_id": seed_owner,
+                         "previous_owner_actor_id": exists["owner_actor_id"],
+                         "seed": True})
+                    counts["owner_updated"] += 1
             else:
                 self.db.execute(
                     "INSERT INTO projects(id,title,scope,owner_actor_id,status,current,next,"
@@ -568,7 +642,8 @@ class KB:
                      pr.get("deliverable_summary"), now(), approver_actor_id, now()))
                 self._log_change("project", pid, "upsert",
                                  {"title": pr["title"], "scope": pr.get("scope", "family"),
-                                  "revision_no": 1, "seed": True})
+                                  "revision_no": 1, "owner_actor_id": owner,
+                                  "seed": True})
                 counts["projects"] += 1
             for disp in pr.get("contributors", []):
                 cid = resolve(disp)

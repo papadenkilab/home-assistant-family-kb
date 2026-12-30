@@ -130,7 +130,9 @@ class Handler(BaseHTTPRequestHandler):
                     project_id=data.get("project_id"),
                     base_revision_no=data.get("base_revision_no"),
                     deliverable_url=data.get("deliverable_url"),
-                    deliverable_summary=data.get("deliverable_summary"))
+                    deliverable_summary=data.get("deliverable_summary"),
+                    owner_actor_id=data.get("owner_actor_id"),
+                    owner_display=data.get("owner_display"))
             if op == "kb_activity_add":
                 if not data.get("idempotency_key"):
                     raise KBError("400: idempotency_key が必須です")
