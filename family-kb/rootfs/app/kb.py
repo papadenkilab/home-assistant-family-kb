@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Family knowledge DB core (phase 2, Home Assistant add-on).
+
+Standard library only. SQLite + FTS5 trigram (LIKE fallback for short terms).
+Actors are a person/agent pair; the actor is always resolved server-side
+from the API key, never from the request body.
+"""
+import argparse, hashlib, json, re, secrets, sqlite3, sys, uuid
+from datetime import datetime, timezone
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS actors(
+  id TEXT PRIMARY KEY, person_label TEXT NOT NULL, agent_label TEXT NOT NULL,
+  display_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, scope TEXT NOT NULL,
+  owner_actor_id TEXT NOT NULL REFERENCES actors(id), status TEXT NOT NULL,
+  current TEXT NOT NULL DEFAULT '', next TEXT NOT NULL DEFAULT '', blocker TEXT NOT NULL DEFAULT '',
+  deliverable_url TEXT, deliverable_summary TEXT, discord_thread_url TEXT, repo_url TEXT,
+  revision_no INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, updated_by TEXT NOT NULL REFERENCES actors(id), updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_contributors(
+  project_id TEXT NOT NULL REFERENCES projects(id), actor_id TEXT NOT NULL REFERENCES actors(id),
+  role TEXT NOT NULL DEFAULT 'contributor', added_by TEXT NOT NULL, added_at TEXT NOT NULL,
+  PRIMARY KEY(project_id, actor_id));
+CREATE TABLE IF NOT EXISTS records(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL, project_id TEXT REFERENCES projects(id), current_revision_id TEXT,
+  created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS revisions(
+  id TEXT PRIMARY KEY, record_id TEXT NOT NULL REFERENCES records(id), revision_no INTEGER NOT NULL,
+  parent_hash TEXT, content_hash TEXT NOT NULL, body_md TEXT NOT NULL, summary_1line TEXT NOT NULL,
+  source_url TEXT, author_actor_id TEXT NOT NULL, approved_by TEXT, approved_at TEXT,
+  UNIQUE(record_id, revision_no));
+CREATE TABLE IF NOT EXISTS proposals(
+  id TEXT PRIMARY KEY, record_id TEXT, project_id TEXT, base_revision_id TEXT,
+  title TEXT, category TEXT, tags TEXT, summary_1line TEXT, source_url TEXT,
+  body_md TEXT NOT NULL, reason TEXT NOT NULL, proposer_actor_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', decided_by TEXT, decided_at TEXT, decision_note TEXT,
+  idempotency_key TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS activity_log(
+  id TEXT PRIMARY KEY, project_id TEXT, record_id TEXT, actor_id TEXT NOT NULL,
+  action TEXT NOT NULL, summary TEXT NOT NULL, evidence_url TEXT,
+  idempotency_key TEXT UNIQUE, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS change_log(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL, node_epoch INTEGER NOT NULL DEFAULT 1,
+  entity TEXT NOT NULL, entity_id TEXT NOT NULL, operation TEXT NOT NULL,
+  payload_json TEXT NOT NULL, schema_version INTEGER NOT NULL DEFAULT 1,
+  payload_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_keys(
+  id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, key_hash TEXT NOT NULL, scopes TEXT NOT NULL,
+  created_at TEXT NOT NULL, revoked_at TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+  record_id UNINDEXED, title, summary, body, tags, tokenize='trigram');
+"""
+
+SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[A-Fa-f0-9]{64,}|[A-Za-z0-9+/=_-]{40,})")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class KBError(Exception):
+    pass
+
+
+class KB:
+    def __init__(self, path, node_id="ha"):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.node_id = node_id
+
+    def init(self):
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+
+    # ---------- 認証 ----------
+    def add_actor(self, person, agent, actor_id=None):
+        aid = actor_id or str(uuid.uuid4())
+        self.db.execute(
+            "INSERT OR IGNORE INTO actors VALUES(?,?,?,?,?,?)",
+            (aid, person, agent, f"{person}／{agent}", "active", now()))
+        self.db.commit()
+        return aid
+
+    def issue_key(self, actor_id, scopes):
+        key = "kb_" + secrets.token_urlsafe(32)
+        self.db.execute("INSERT INTO api_keys VALUES(?,?,?,?,?,NULL)",
+                        (str(uuid.uuid4()), actor_id, sha(key), ",".join(scopes), now()))
+        self.db.commit()
+        return key  # 本体は発行時のみ返す。DBにはハッシュのみ
+
+    def revoke_key(self, key):
+        cur = self.db.execute("UPDATE api_keys SET revoked_at=? WHERE key_hash=? AND revoked_at IS NULL",
+                              (now(), sha(key)))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def auth(self, key, scope):
+        """actorはキーからサーバー側で確定する。本文のactor指定は受け付けない。"""
+        row = self.db.execute(
+            "SELECT * FROM api_keys WHERE key_hash=? AND revoked_at IS NULL", (sha(key),)).fetchone()
+        if not row:
+            raise KBError("403: キーが無効または失効しています")
+        if scope not in row["scopes"].split(","):
+            raise KBError(f"403: スコープ {scope} がありません")
+        return row["actor_id"]
+
+    # ---------- 内部 ----------
+    def _log_change(self, entity, entity_id, operation, payload):
+        pj = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        self.db.execute(
+            "INSERT INTO change_log(node_id,entity,entity_id,operation,payload_json,payload_hash,created_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (self.node_id, entity, entity_id, operation, pj, sha(pj), now()))
+
+    def _activity(self, actor_id, action, summary, project_id=None, record_id=None,
+                  evidence_url=None, idempotency_key=None, created_at=None):
+        aid = str(uuid.uuid4())
+        try:
+            self.db.execute(
+                "INSERT INTO activity_log VALUES(?,?,?,?,?,?,?,?,?)",
+                (aid, project_id, record_id, actor_id, action, summary, evidence_url,
+                 idempotency_key, created_at or now()))
+        except sqlite3.IntegrityError:
+            return None  # idempotency_key重複＝再送。既存を正とする
+        self._log_change("activity", aid, "upsert",
+                         {"actor_id": actor_id, "action": action, "summary": summary,
+                          "project_id": project_id, "record_id": record_id})
+        return aid
+
+    def _fts_refresh(self, record_id):
+        self.db.execute("DELETE FROM records_fts WHERE record_id=?", (record_id,))
+        row = self.db.execute(
+            "SELECT r.title, r.tags, v.summary_1line, v.body_md FROM records r"
+            " JOIN revisions v ON v.id=r.current_revision_id WHERE r.id=?", (record_id,)).fetchone()
+        if row:
+            self.db.execute("INSERT INTO records_fts VALUES(?,?,?,?,?)",
+                            (record_id, row["title"], row["summary_1line"], row["body_md"], row["tags"]))
+
+    def _can_write_project(self, actor_id, project_id):
+        p = self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        if not p:
+            raise KBError("プロジェクトが見つかりません")
+        if p["owner_actor_id"] == actor_id:
+            return p
+        c = self.db.execute(
+            "SELECT role FROM project_contributors WHERE project_id=? AND actor_id=?",
+            (project_id, actor_id)).fetchone()
+        if c and c["role"] == "contributor":
+            return p
+        raise KBError("403: ownerまたは参加者のみ更新できます")
+
+    # ---------- 知識レコード ----------
+    def propose(self, key, body_md, reason, title=None, category=None, tags="",
+                summary_1line="", source_url=None, record_id=None, project_id=None,
+                idempotency_key=None):
+        actor = self.auth(key, "kb:propose")
+        warnings = ["キーらしき文字列が含まれています。承認者の最終確認が必要です"] if SECRET_RE.search(body_md) else []
+        pid = str(uuid.uuid4())
+        try:
+            self.db.execute(
+                "INSERT INTO proposals(id,record_id,project_id,title,category,tags,summary_1line,"
+                "source_url,body_md,reason,proposer_actor_id,idempotency_key,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, record_id, project_id, title, category, tags, summary_1line, source_url,
+                 body_md, reason, actor, idempotency_key or str(uuid.uuid4()), now()))
+        except sqlite3.IntegrityError:
+            self.db.rollback()
+            return {"duplicate": True, "warnings": warnings}
+        self._activity(actor, "propose", f"提案: {title or record_id}", project_id, record_id)
+        self.db.commit()
+        return {"proposal_id": pid, "warnings": warnings}
+
+    def decide(self, key, proposal_id, approve, note=""):
+        actor = self.auth(key, "kb:approve")
+        p = self.db.execute("SELECT * FROM proposals WHERE id=? AND status='pending'",
+                            (proposal_id,)).fetchone()
+        if not p:
+            raise KBError("承認待ちの提案が見つかりません")
+        self_approved = (p["proposer_actor_id"] == actor)
+        self.db.execute(
+            "UPDATE proposals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
+            ("approved" if approve else "rejected", actor, now(), note, proposal_id))
+        record_id = p["record_id"]
+        if approve:
+            if record_id is None:
+                record_id = str(uuid.uuid4())
+                self.db.execute(
+                    "INSERT INTO records VALUES(?,?,?,?,?,NULL,NULL,?,?,?)",
+                    (record_id, p["title"], p["category"], p["tags"] or "", "approved",
+                     p["proposer_actor_id"], now(), now()))
+                rev_no, parent = 1, None
+            else:
+                cur = self.db.execute(
+                    "SELECT v.revision_no, v.content_hash FROM records r"
+                    " JOIN revisions v ON v.id=r.current_revision_id WHERE r.id=?",
+                    (record_id,)).fetchone()
+                rev_no, parent = cur["revision_no"] + 1, cur["content_hash"]
+            rid = str(uuid.uuid4())
+            self.db.execute(
+                "INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, record_id, rev_no, parent, sha(p["body_md"]), p["body_md"],
+                 p["summary_1line"] or "", p["source_url"], p["proposer_actor_id"], actor, now()))
+            self.db.execute(
+                "UPDATE records SET current_revision_id=?, status='approved', updated_at=? WHERE id=?",
+                (rid, now(), record_id))
+            self._fts_refresh(record_id)
+            self._log_change("record", record_id, "upsert",
+                             {"revision_no": rev_no, "content_hash": sha(p["body_md"])})
+        summary = ("承認" if approve else "却下") + f": {p['title'] or record_id}"
+        if self_approved:
+            summary += "（自己承認）"
+        if note:
+            summary += f" 理由: {note}"
+        self._activity(actor, "approve" if approve else "reject", summary, p["project_id"], record_id)
+        self.db.commit()
+        return {"record_id": record_id, "self_approved": self_approved}
+
+    def deprecate(self, key, record_id, reason):
+        actor = self.auth(key, "kb:approve")
+        self.db.execute("UPDATE records SET status='deprecated', updated_at=? WHERE id=?",
+                        (now(), record_id))
+        self._log_change("record", record_id, "deprecate", {"reason": reason})
+        self._activity(actor, "judge", f"失効: {record_id} 理由: {reason}", record_id=record_id)
+        self.db.commit()
+
+    def search(self, key, query, category=None, include_deprecated=False, limit=20):
+        self.auth(key, "kb:read")
+        terms = [t for t in re.split(r"\s+", query.strip()) if t]
+        where = ["r.status='approved'"] if not include_deprecated else ["1=1"]
+        params = []
+        if category:
+            where.append("r.category=?"); params.append(category)
+        base = ("SELECT r.id, r.title, r.category, r.tags, r.status, r.updated_at,"
+                " v.summary_1line FROM records r JOIN revisions v ON v.id=r.current_revision_id")
+        if terms and all(len(t) >= 3 for t in terms):
+            match = " AND ".join('"' + t.replace('"', '""') + '"' for t in terms)
+            sql = (base + " JOIN records_fts f ON f.record_id=r.id WHERE f.records_fts MATCH ? AND "
+                   + " AND ".join(where) + " ORDER BY r.updated_at DESC LIMIT ?")
+            rows = self.db.execute(sql, [match] + params + [limit]).fetchall()
+            method = "fts5-trigram"
+        else:
+            # 2文字語など trigram が効かない場合はLIKE部分一致へフォールバック
+            score_parts, score_params = [], []
+            for t in terms:
+                where.append("(r.title LIKE ? OR v.summary_1line LIKE ? OR v.body_md LIKE ? OR r.tags LIKE ?)")
+                params += [f"%{t}%"] * 4
+                score_parts.append("(CASE WHEN r.title LIKE ? THEN 3 ELSE 0 END"
+                                   " + CASE WHEN v.summary_1line LIKE ? THEN 2 ELSE 0 END"
+                                   " + CASE WHEN r.tags LIKE ? THEN 2 ELSE 0 END)")
+                score_params += [f"%{t}%"] * 3
+            sql = (base + " WHERE " + " AND ".join(where)
+                   + " ORDER BY (" + " + ".join(score_parts) + ") DESC, r.updated_at DESC LIMIT ?")
+            rows = self.db.execute(sql, params + score_params + [limit]).fetchall()
+            method = "like-fallback"
+        return {"method": method, "node": self.node_id,
+                "results": [dict(r) for r in rows]}
+
+    def get_record(self, key, record_id):
+        self.auth(key, "kb:read")
+        row = self.db.execute(
+            "SELECT r.*, v.revision_no, v.content_hash, v.body_md, v.summary_1line, v.source_url"
+            " FROM records r JOIN revisions v ON v.id=r.current_revision_id WHERE r.id=?",
+            (record_id,)).fetchone()
+        if not row:
+            raise KBError("レコードが見つかりません")
+        return dict(row)
+
+    # ---------- プロジェクトと進捗 ----------
+    def project_upsert(self, key, title, scope, status="active", current="", next_="",
+                       blocker="", project_id=None, base_revision_no=None,
+                       deliverable_url=None, deliverable_summary=None, owner_actor_id=None):
+        actor = self.auth(key, "kb:report")
+        if project_id is None:
+            pid = str(uuid.uuid4())
+            self.db.execute(
+                "INSERT INTO projects(id,title,scope,owner_actor_id,status,current,next,blocker,"
+                "deliverable_url,deliverable_summary,created_at,updated_by,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, title, scope, owner_actor_id or actor, status, current, next_, blocker,
+                 deliverable_url, deliverable_summary, now(), actor, now()))
+            self._activity(actor, "progress", f"プロジェクト登録: {title}（{scope}）", pid)
+            self._log_change("project", pid, "upsert", {"title": title, "scope": scope, "revision_no": 1})
+            self.db.commit()
+            return {"project_id": pid, "revision_no": 1}
+        p = self._can_write_project(actor, project_id)
+        if base_revision_no is not None and base_revision_no != p["revision_no"]:
+            self._activity(actor, "correct",
+                           f"進捗競合: {p['title']} base={base_revision_no} current={p['revision_no']}のため未適用",
+                           project_id)
+            self.db.commit()
+            raise KBError(f"競合: 現在の版は {p['revision_no']} です。再確認してください")
+        new_rev = p["revision_no"] + 1
+        self.db.execute(
+            "UPDATE projects SET title=?, scope=?, status=?, current=?, next=?, blocker=?,"
+            " deliverable_url=?, deliverable_summary=?, revision_no=?, updated_by=?, updated_at=?"
+            " WHERE id=?",
+            (title, scope, status, current, next_, blocker, deliverable_url,
+             deliverable_summary, new_rev, actor, now(), project_id))
+        self._activity(actor, "progress",
+                       f"進捗更新: {title} 現在={current} 次={next_}" + (f" ブロッカー={blocker}" if blocker else ""),
+                       project_id)
+        self._log_change("project", project_id, "upsert", {"title": title, "revision_no": new_rev})
+        self.db.commit()
+        return {"project_id": project_id, "revision_no": new_rev}
+
+    def add_contributor(self, key, project_id, actor_id, role="contributor"):
+        actor = self.auth(key, "kb:report")
+        self._can_write_project(actor, project_id)
+        self.db.execute("INSERT OR REPLACE INTO project_contributors VALUES(?,?,?,?,?)",
+                        (project_id, actor_id, role, actor, now()))
+        self.db.commit()
+
+    def activity_add(self, key, action, summary, project_id=None, evidence_url=None,
+                     idempotency_key=None):
+        actor = self.auth(key, "kb:report")
+        if project_id:
+            p = self._can_write_project(actor, project_id)
+            if p["scope"] == "personal_shared" and action != "post":
+                raise KBError("403: personal_shared PJは成果登録（post）のみ受け付けます")
+        aid = self._activity(actor, action, summary, project_id, evidence_url=evidence_url,
+                             idempotency_key=idempotency_key)
+        self.db.commit()
+        return {"activity_id": aid, "duplicate": aid is None}
+
+    def activity_list(self, key, actor_id=None, project_id=None, since=None, limit=50):
+        self.auth(key, "kb:read")
+        where, params = ["1=1"], []
+        if actor_id: where.append("a.actor_id=?"); params.append(actor_id)
+        if project_id: where.append("a.project_id=?"); params.append(project_id)
+        if since: where.append("a.created_at>=?"); params.append(since)
+        rows = self.db.execute(
+            "SELECT a.*, ac.display_name AS actor, p.title AS project FROM activity_log a"
+            " JOIN actors ac ON ac.id=a.actor_id LEFT JOIN projects p ON p.id=a.project_id"
+            " WHERE " + " AND ".join(where) + " ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?",
+            params + [limit]).fetchall()
+        return [dict(r) for r in rows]
+
+    def projects(self, key, scope=None, status=None):
+        self.auth(key, "kb:read")
+        where, params = ["1=1"], []
+        if scope: where.append("p.scope=?"); params.append(scope)
+        if status: where.append("p.status=?"); params.append(status)
+        rows = self.db.execute(
+            "SELECT p.*, ac.display_name AS owner FROM projects p"
+            " JOIN actors ac ON ac.id=p.owner_actor_id WHERE " + " AND ".join(where)
+            + " ORDER BY p.updated_at DESC", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def status(self, key):
+        self.auth(key, "kb:read")
+        q = lambda s: self.db.execute(s).fetchone()[0]
+        return {"node": self.node_id,
+                "records": q("SELECT COUNT(*) FROM records WHERE status='approved'"),
+                "projects": q("SELECT COUNT(*) FROM projects"),
+                "pending_proposals": q("SELECT COUNT(*) FROM proposals WHERE status='pending'"),
+                "activity": q("SELECT COUNT(*) FROM activity_log")}
+
+    # ---------- phase 2 additions ----------
+    def list_actors(self):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM actors ORDER BY created_at")]
+
+    def list_keys(self):
+        return [dict(r) for r in self.db.execute(
+            "SELECT k.id, k.actor_id, k.scopes, k.created_at, k.revoked_at,"
+            " a.display_name AS actor FROM api_keys k JOIN actors a ON a.id=k.actor_id"
+            " ORDER BY k.created_at")]
+
+    def revoke_key_by_id(self, key_id):
+        cur = self.db.execute(
+            "UPDATE api_keys SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+            (now(), key_id))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def pending_proposals(self):
+        rows = self.db.execute(
+            "SELECT p.*, a.display_name AS proposer FROM proposals p"
+            " JOIN actors a ON a.id=p.proposer_actor_id"
+            " WHERE p.status='pending' ORDER BY p.created_at").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_proposal(self, proposal_id):
+        row = self.db.execute(
+            "SELECT p.*, a.display_name AS proposer FROM proposals p"
+            " JOIN actors a ON a.id=p.proposer_actor_id WHERE p.id=?",
+            (proposal_id,)).fetchone()
+        return dict(row) if row else None
+
+    def decide_as(self, actor_id, proposal_id, approve, note=""):
+        """Approval by a human via the Ingress UI. No API key is involved."""
+        p = self.db.execute("SELECT * FROM proposals WHERE id=? AND status='pending'",
+                            (proposal_id,)).fetchone()
+        if not p:
+            raise KBError("承認待ちの提案が見つかりません")
+        self_approved = (p["proposer_actor_id"] == actor_id)
+        self.db.execute(
+            "UPDATE proposals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
+            ("approved" if approve else "rejected", actor_id, now(), note, proposal_id))
+        record_id = p["record_id"]
+        if approve:
+            if record_id is None:
+                record_id = str(uuid.uuid4())
+                self.db.execute(
+                    "INSERT INTO records VALUES(?,?,?,?,?,NULL,NULL,?,?,?)",
+                    (record_id, p["title"], p["category"], p["tags"] or "", "approved",
+                     p["proposer_actor_id"], now(), now()))
+                rev_no, parent = 1, None
+            else:
+                cur = self.db.execute(
+                    "SELECT v.revision_no, v.content_hash FROM records r"
+                    " JOIN revisions v ON v.id=r.current_revision_id WHERE r.id=?",
+                    (record_id,)).fetchone()
+                if not cur:
+                    raise KBError("改訂対象のレコードが見つかりません")
+                rev_no, parent = cur["revision_no"] + 1, cur["content_hash"]
+                if p["title"]:
+                    self.db.execute(
+                        "UPDATE records SET title=?, category=?, tags=? WHERE id=?",
+                        (p["title"], p["category"] or "", p["tags"] or "", record_id))
+            rid = str(uuid.uuid4())
+            self.db.execute(
+                "INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, record_id, rev_no, parent, sha(p["body_md"]), p["body_md"],
+                 p["summary_1line"] or "", p["source_url"], p["proposer_actor_id"],
+                 actor_id, now()))
+            self.db.execute(
+                "UPDATE records SET current_revision_id=?, status='approved', updated_at=? WHERE id=?",
+                (rid, now(), record_id))
+            self._fts_refresh(record_id)
+            self._log_change("record", record_id, "upsert",
+                             {"revision_no": rev_no, "content_hash": sha(p["body_md"])})
+        summary = ("承認" if approve else "却下") + f": {p['title'] or record_id}"
+        if self_approved:
+            summary += "（自己承認）"
+        if note:
+            summary += f" 理由: {note}"
+        self._activity(actor_id, "approve" if approve else "reject", summary,
+                       p["project_id"], record_id)
+        self.db.commit()
+        return {"record_id": record_id, "self_approved": self_approved}
+
+    def list_recent(self, key, since=None, limit=20):
+        self.auth(key, "kb:read")
+        where, params = ["1=1"], []
+        if since:
+            where.append("r.updated_at>=?"); params.append(since)
+        rows = self.db.execute(
+            "SELECT r.id, r.title, r.category, r.tags, r.status, r.updated_at,"
+            " v.summary_1line, v.revision_no FROM records r"
+            " JOIN revisions v ON v.id=r.current_revision_id WHERE "
+            + " AND ".join(where) + " ORDER BY r.updated_at DESC LIMIT ?",
+            params + [limit]).fetchall()
+        return {"node": self.node_id, "results": [dict(r) for r in rows]}
+
+    def project_get(self, key, project_id, activity_limit=20):
+        self.auth(key, "kb:read")
+        row = self.db.execute(
+            "SELECT p.*, a.display_name AS owner FROM projects p"
+            " JOIN actors a ON a.id=p.owner_actor_id WHERE p.id=?",
+            (project_id,)).fetchone()
+        if not row:
+            raise KBError("プロジェクトが見つかりません")
+        acts = self.db.execute(
+            "SELECT a.*, ac.display_name AS actor FROM activity_log a"
+            " JOIN actors ac ON ac.id=a.actor_id WHERE a.project_id=?"
+            " ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?", (project_id, activity_limit)).fetchall()
+        contribs = self.db.execute(
+            "SELECT c.actor_id, c.role, a.display_name FROM project_contributors c"
+            " JOIN actors a ON a.id=c.actor_id WHERE c.project_id=?",
+            (project_id,)).fetchall()
+        return {"project": dict(row), "activity": [dict(r) for r in acts],
+                "contributors": [dict(r) for r in contribs]}
+
+    def stale_projects(self, days=14):
+        rows = self.db.execute(
+            "SELECT p.id, p.title, p.updated_at, a.display_name AS owner FROM projects p"
+            " JOIN actors a ON a.id=p.owner_actor_id"
+            " WHERE p.scope='family' AND p.status='active'"
+            " AND p.updated_at < datetime('now', ?) ORDER BY p.updated_at",
+            (f"-{int(days)} days",)).fetchall()
+        return [dict(r) for r in rows]
+
+    def import_seed(self, seed, approver_actor_id, default_owner_actor_id=None):
+        """Bulk-approve an initial seed (records/projects/activity).
+
+        Idempotent: deterministic UUIDs derived from seed ids, so re-importing
+        the same seed does not duplicate rows. The seed hash is recorded in
+        the activity log as evidence.
+        """
+        seed_json = json.dumps(seed, ensure_ascii=False, sort_keys=True)
+        seed_hash = sha(seed_json)
+        ns = uuid.UUID("6f1c2a90-0000-4000-8000-000000000001")
+        def det(kind, sid):
+            return str(uuid.uuid5(ns, f"{kind}:{sid}"))
+        actor_by_display = {row["display_name"]: row["id"]
+                            for row in self.list_actors()}
+        for a in seed.get("actors", []):
+            person = a["person_label"]
+            agent = a.get("agent_label") or ""
+            display = f"{person}／{agent}"
+            if display not in actor_by_display:
+                actor_by_display[display] = self.add_actor(
+                    person, agent, det("actor", display))
+        def resolve(display):
+            if display and display in actor_by_display:
+                return actor_by_display[display]
+            return None
+        counts = {"actors": len(seed.get("actors", [])), "records": 0,
+                  "projects": 0, "activity": 0, "skipped": 0}
+        project_ids = {}
+        for pr in seed.get("projects", []):
+            pid = det("project", pr["id"])
+            project_ids[pr["id"]] = pid
+            owner = resolve(pr.get("owner_display")) or default_owner_actor_id or approver_actor_id
+            exists = self.db.execute("SELECT id FROM projects WHERE id=?", (pid,)).fetchone()
+            if exists:
+                counts["skipped"] += 1
+            else:
+                self.db.execute(
+                    "INSERT INTO projects(id,title,scope,owner_actor_id,status,current,next,"
+                    "blocker,deliverable_url,deliverable_summary,created_at,updated_by,updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, pr["title"], pr.get("scope", "family"), owner,
+                     pr.get("status", "active"), pr.get("current", ""), pr.get("next", ""),
+                     pr.get("blocker", ""), pr.get("deliverable_url"),
+                     pr.get("deliverable_summary"), now(), approver_actor_id, now()))
+                self._log_change("project", pid, "upsert",
+                                 {"title": pr["title"], "scope": pr.get("scope", "family"),
+                                  "revision_no": 1, "seed": True})
+                counts["projects"] += 1
+            for disp in pr.get("contributors", []):
+                cid = resolve(disp)
+                if cid:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO project_contributors VALUES(?,?,?,?,?)",
+                        (pid, cid, "contributor", approver_actor_id, now()))
+        for rec in seed.get("records", []):
+            rid = det("record", rec["id"])
+            if self.db.execute("SELECT id FROM records WHERE id=?", (rid,)).fetchone():
+                counts["skipped"] += 1
+                continue
+            author = resolve(rec.get("author_display")) or approver_actor_id
+            self.db.execute(
+                "INSERT INTO records VALUES(?,?,?,?,?,?,NULL,?,?,?)",
+                (rid, rec["title"], rec["category"], rec.get("tags", ""), "approved",
+                 project_ids.get(rec.get("project_id")), author, now(), now()))
+            vid = det("revision", rec["id"] + ":1")
+            self.db.execute(
+                "INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (vid, rid, 1, None, sha(rec["body_md"]), rec["body_md"],
+                 rec.get("summary_1line", ""), rec.get("source_url"), author,
+                 approver_actor_id, now()))
+            self.db.execute("UPDATE records SET current_revision_id=? WHERE id=?", (vid, rid))
+            self._fts_refresh(rid)
+            self._log_change("record", rid, "upsert",
+                             {"revision_no": 1, "content_hash": sha(rec["body_md"]),
+                              "seed": True})
+            counts["records"] += 1
+        for act in seed.get("activity", []):
+            actor = resolve(act.get("actor_display")) or approver_actor_id
+            aid = self._activity(
+                actor, act["action"], act["summary"],
+                project_ids.get(act.get("project_id")), None,
+                act.get("evidence_url"), act.get("idempotency_key"),
+                act.get("created_at"))
+            if aid:
+                counts["activity"] += 1
+            else:
+                counts["skipped"] += 1
+        self._activity(approver_actor_id, "approve",
+                       f"初期投入を一括承認: レコード{counts['records']}件"
+                       f"プロジェクト{counts['projects']}件 履歴{counts['activity']}件"
+                       f" seed_hash={seed_hash}",
+                       idempotency_key=f"seed-import:{seed_hash}")
+        self.db.commit()
+        return {"seed_hash": seed_hash, "counts": counts}
+
+    def export_markdown(self):
+        lines = ["# Family knowledge DB export", "", f"Exported: {now()}", ""]
+        for r in self.db.execute(
+                "SELECT r.title, r.category, r.tags, r.status, v.summary_1line, v.body_md"
+                " FROM records r JOIN revisions v ON v.id=r.current_revision_id"
+                " ORDER BY r.category, r.title"):
+            lines += [f"## [{r['category']}] {r['title']}", "",
+                      f"- status: {r['status']}", f"- tags: {r['tags']}",
+                      f"- summary: {r['summary_1line']}", "", r["body_md"], ""]
+        lines += ["# Projects", ""]
+        for p in self.db.execute(
+                "SELECT p.*, a.display_name AS owner FROM projects p"
+                " JOIN actors a ON a.id=p.owner_actor_id ORDER BY p.scope, p.title"):
+            lines.append(f"- [{p['scope']}/{p['status']}] {p['title']} owner={p['owner']}"
+                         f" current={p['current']} next={p['next']}"
+                         + (f" blocker={p['blocker']}" if p["blocker"] else ""))
+        return "\n".join(lines) + "\n"
+
+
+    def export(self):
+        out = {}
+        for table in ["actors", "projects", "project_contributors", "records", "revisions",
+                      "proposals", "activity_log"]:
+            out[table] = [dict(r) for r in self.db.execute(f"SELECT * FROM {table}")]
+        out["exported_at"] = now()
+        return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description="家族共通知識DB フェーズ1試作")
+    ap.add_argument("--db", default="family-kb.db")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    s = sub.add_parser("search"); s.add_argument("query"); s.add_argument("--key", required=True)
+    s = sub.add_parser("status"); s.add_argument("--key", required=True)
+    s = sub.add_parser("activity"); s.add_argument("--key", required=True); s.add_argument("--since")
+    s = sub.add_parser("projects"); s.add_argument("--key", required=True); s.add_argument("--scope")
+    sub.add_parser("export")
+    args = ap.parse_args()
+    kb = KB(args.db)
+    kb.init()
+    if args.cmd == "init":
+        print("initialized", args.db)
+    elif args.cmd == "search":
+        print(json.dumps(kb.search(args.key, args.query), ensure_ascii=False, indent=1))
+    elif args.cmd == "status":
+        print(json.dumps(kb.status(args.key), ensure_ascii=False))
+    elif args.cmd == "activity":
+        for r in kb.activity_list(args.key, since=args.since):
+            print(r["created_at"], r["actor"], r["action"], r["summary"])
+    elif args.cmd == "projects":
+        for r in kb.projects(args.key, scope=args.scope):
+            print(f"[{r['scope']}] {r['title']} owner={r['owner']} current={r['current']} next={r['next']}"
+                  + (f" blocker={r['blocker']}" if r["blocker"] else ""))
+    elif args.cmd == "export":
+        print(json.dumps(kb.export(), ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KBError as e:
+        print(str(e), file=sys.stderr); sys.exit(1)

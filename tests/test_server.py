@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""HTTP-level tests for the Family KB add-on (API + Ingress UI)."""
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+
+APP = os.path.join(os.path.dirname(__file__), "..", "family-kb", "rootfs", "app")
+sys.path.insert(0, os.path.abspath(APP))
+
+_tmp = tempfile.mkdtemp()
+os.environ["KB_DB_PATH"] = os.path.join(_tmp, "test.db")
+os.environ["KB_EXPORT_DIR"] = os.path.join(_tmp, "export")
+import server  # noqa: E402
+
+
+def req(port, path, data=None, key=None, form=None):
+    url = f"http://127.0.0.1:{port}{path}"
+    headers = {}
+    body = None
+    if form is not None:
+        body = urllib.parse.urlencode(form, doseq=True).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif data is not None:
+        body = json.dumps(data).encode()
+        headers["Content-Type"] = "application/json"
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    r = urllib.request.Request(url, data=body, headers=headers,
+                               method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+class FamilyKBTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.api_srv = server.make_server(0, False)
+        cls.ing = server.make_server(0, True)
+        cls.api_port = cls.api_srv.server_address[1]
+        cls.ing_port = cls.ing.server_address[1]
+        for s in (cls.api_srv, cls.ing):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        kb = server.kb
+        cls.alice = kb.add_actor("Alice", "agent-a")
+        cls.bob = kb.add_actor("Bob", "agent-b")
+        cls.key_a = kb.issue_key(cls.alice, ["kb:read", "kb:propose", "kb:report"])
+        cls.key_b = kb.issue_key(cls.bob, ["kb:read", "kb:propose", "kb:report"])
+        cls.key_ro = kb.issue_key(cls.bob, ["kb:read"])
+
+    def api(self, op, data, key):
+        code, text = req(self.api_port, f"/api/{op}", data, key)
+        return code, json.loads(text)
+
+    def test_01_seed_import_and_search(self):
+        seed = {
+            "actors": [{"person_label": "Alice", "agent_label": "agent-a"}],
+            "records": [
+                {"id": "r1", "title": "Memory curation principles", "category": "方法",
+                 "tags": "記憶整理,MEMORY", "summary_1line": "One fact per entry.",
+                 "body_md": "記憶整理の原則。本文はリンクを正とする。",
+                 "author_display": "Alice／agent-a"},
+                {"id": "r2", "title": "Posting rules", "category": "取り決め",
+                 "tags": "Discord,投稿", "summary_1line": "Final versions only.",
+                 "body_md": "完成・最終版のみ投稿する。素材は別フォーラム。",
+                 "author_display": "Alice／agent-a"},
+            ],
+            "projects": [
+                {"id": "p1", "title": "Shared project", "scope": "family",
+                 "owner_display": "Alice／agent-a", "current": "phase 2",
+                 "next": "deploy", "blocker": "",
+                 "contributors": ["Bob／agent-b"]},
+                {"id": "p2", "title": "Personal deliverable", "scope": "personal_shared",
+                 "owner_display": None, "deliverable_url": "https://example.com",
+                 "deliverable_summary": "one line"},
+            ],
+            "activity": [
+                {"actor_display": "Alice／agent-a", "action": "release",
+                 "summary": "seed milestone", "project_id": "p1",
+                 "idempotency_key": "seed-act-1"},
+            ],
+        }
+        # preview then import through the Ingress UI
+        code, text = req(self.ing_port, "/seed_preview", form={
+            "csrf": server.CSRF, "seed_json": json.dumps(seed, ensure_ascii=False),
+            "actor_id": self.alice, "default_owner": self.alice})
+        self.assertEqual(code, 200)
+        self.assertIn("seed_hash", text)
+        self.assertIn("owner未確定", text)
+        code, text = req(self.ing_port, "/seed_import", form={
+            "csrf": server.CSRF, "seed_json": json.dumps(seed, ensure_ascii=False),
+            "actor_id": self.alice, "default_owner": self.alice})
+        self.assertEqual(code, 200)
+        # re-import is idempotent
+        code, text = req(self.ing_port, "/seed_import", form={
+            "csrf": server.CSRF, "seed_json": json.dumps(seed, ensure_ascii=False),
+            "actor_id": self.alice, "default_owner": self.alice})
+        self.assertIn("&quot;records&quot;: 0", text)
+
+        for query, expect in [("記憶整理", "Memory curation principles"),
+                              ("投稿", "Posting rules"),      # 2-char LIKE fallback
+                              ("素材", "Posting rules"),
+                              ("終版", "Posting rules")]:       # substring trigram
+            code, res = self.api("kb_search", {"query": query}, self.key_a)
+            self.assertEqual(code, 200, res)
+            self.assertTrue(res["results"], query)
+            self.assertEqual(res["results"][0]["title"], expect, query)
+
+        code, res = self.api("kb_activity", {}, self.key_a)
+        self.assertTrue(any("seed milestone" in a["summary"] for a in res["activity"]))
+        code, res = self.api("kb_status", {}, self.key_a)
+        self.assertEqual(res["records"], 2)
+        self.assertEqual(res["projects"], 2)
+
+    def test_02_permissions_and_approval_flow(self):
+        # read-only key cannot propose
+        code, res = self.api("kb_propose",
+                             {"body_md": "x", "reason": "y", "title": "t",
+                              "idempotency_key": "t-ro"}, self.key_ro)
+        self.assertEqual(code, 403)
+        # propose -> not searchable -> approve via Ingress -> searchable
+        code, res = self.api("kb_propose",
+                             {"body_md": "新しい手順の本文", "reason": "追加",
+                              "title": "New procedure", "category": "手順",
+                              "summary_1line": "s", "idempotency_key": "t-prop-1"},
+                             self.key_b)
+        self.assertEqual(code, 200, res)
+        pid = res["proposal_id"]
+        code, res = self.api("kb_search", {"query": "New procedure"}, self.key_a)
+        self.assertEqual(res["results"], [])
+        # API approval is always refused (no approve key exists)
+        code, res = self.api("kb_approve", {"proposal_id": pid}, self.key_b)
+        self.assertEqual(code, 403)
+        # Ingress approval
+        code, text = req(self.ing_port, f"/proposal?id={pid}")
+        self.assertEqual(code, 200)
+        self.assertIn("新しい手順の本文", text)
+        code, text = req(self.ing_port, "/decide", form={
+            "csrf": server.CSRF, "id": pid, "actor_id": self.alice,
+            "decision": "approve", "note": "ok"})
+        self.assertEqual(code, 200)
+        code, res = self.api("kb_search", {"query": "New procedure"}, self.key_a)
+        self.assertEqual(len(res["results"]), 1)
+        # reject requires a reason
+        code, res = self.api("kb_propose",
+                             {"body_md": "却下テスト", "reason": "r", "title": "Reject me",
+                              "category": "注意", "summary_1line": "s",
+                              "idempotency_key": "t-prop-2"}, self.key_b)
+        pid2 = res["proposal_id"]
+        code, text = req(self.ing_port, "/decide", form={
+            "csrf": server.CSRF, "id": pid2, "actor_id": self.alice,
+            "decision": "reject", "note": ""})
+        self.assertEqual(code, 400)
+        code, text = req(self.ing_port, "/decide", form={
+            "csrf": server.CSRF, "id": pid2, "actor_id": self.alice,
+            "decision": "reject", "note": "不要"})
+        self.assertEqual(code, 200)
+
+    def test_03_secret_warning(self):
+        code, res = self.api("kb_propose",
+                             {"body_md": "key sk-1234567890abcdefghij here",
+                              "reason": "r", "title": "Secret", "category": "注意",
+                              "summary_1line": "s", "idempotency_key": "t-secret"},
+                             self.key_b)
+        self.assertTrue(res["warnings"])
+
+    def test_04_project_conflict_and_personal_shared(self):
+        code, res = self.api("kb_projects", {"scope": "family"}, self.key_a)
+        proj = [p for p in res["projects"] if p["title"] == "Shared project"][0]
+        # contributor can update with the right base revision
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Shared project", "scope": "family",
+                              "current": "updated by contributor",
+                              "project_id": proj["id"],
+                              "base_revision_no": proj["revision_no"]}, self.key_b)
+        self.assertEqual(code, 200, res)
+        # stale base revision conflicts
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Shared project", "scope": "family",
+                              "current": "stale", "project_id": proj["id"],
+                              "base_revision_no": proj["revision_no"]}, self.key_a)
+        self.assertEqual(code, 409)
+        # personal_shared: only deliverable posts
+        code, res = self.api("kb_projects", {"scope": "personal_shared"}, self.key_a)
+        personal = res["projects"][0]
+        code, res = self.api("kb_activity_add",
+                             {"action": "implement", "summary": "progress",
+                              "project_id": personal["id"],
+                              "idempotency_key": "t-ps-1"}, self.key_a)
+        self.assertEqual(code, 403)
+        code, res = self.api("kb_activity_add",
+                             {"action": "post", "summary": "deliverable",
+                              "project_id": personal["id"],
+                              "evidence_url": "https://example.com",
+                              "idempotency_key": "t-ps-2"}, self.key_a)
+        self.assertEqual(code, 200, res)
+        # idempotent activity
+        code, res = self.api("kb_activity_add",
+                             {"action": "post", "summary": "deliverable",
+                              "project_id": personal["id"],
+                              "idempotency_key": "t-ps-2"}, self.key_a)
+        self.assertTrue(res["duplicate"])
+
+    def test_05_revoked_key_and_sync_501(self):
+        tmp = server.kb.issue_key(self.bob, ["kb:read"])
+        server.kb.revoke_key(tmp)
+        code, res = self.api("kb_search", {"query": "x"}, tmp)
+        self.assertEqual(code, 403)
+        code, res = self.api("kb_sync_pull", {"since_seq": 0}, self.key_a)
+        self.assertEqual(code, 501)
+        code, text = req(self.api_port, "/health")
+        self.assertEqual(code, 200)
+
+    def test_06_ingress_csrf_and_key_issue(self):
+        code, text = req(self.ing_port, "/add_actor",
+                         form={"person": "Eve", "agent": "agent-e"})
+        self.assertEqual(code, 403)
+        code, text = req(self.ing_port, "/issue_key", form={
+            "csrf": server.CSRF, "actor_id": self.alice,
+            "scope": ["kb:read", "kb:approve"]})
+        self.assertEqual(code, 200)
+        self.assertIn("kb_", text)  # shown once; approve scope was filtered out
+        keys = server.kb.list_keys()
+        self.assertTrue(all("kb:approve" not in k["scopes"] for k in keys))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
