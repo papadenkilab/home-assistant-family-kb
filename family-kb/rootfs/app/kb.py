@@ -11,7 +11,7 @@ contributor to every family project, and only exclusions are specified
 (project_contributors role='excluded', set by the project owner). Project
 updates require the owner or a contributor; excluded actors get 403.
 """
-import argparse, hashlib, json, re, secrets, sqlite3, sys, uuid
+import argparse, base64, hashlib, json, mimetypes, os, re, secrets, sqlite3, sys, uuid
 from datetime import datetime, timezone
 
 SCHEMA = """
@@ -56,11 +56,30 @@ CREATE TABLE IF NOT EXISTS change_log(
 CREATE TABLE IF NOT EXISTS api_keys(
   id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, key_hash TEXT NOT NULL, scopes TEXT NOT NULL,
   created_at TEXT NOT NULL, revoked_at TEXT);
+CREATE TABLE IF NOT EXISTS attachments(
+  id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id),
+  record_id TEXT REFERENCES records(id), filename TEXT NOT NULL,
+  size INTEGER NOT NULL, sha256 TEXT NOT NULL, mime TEXT NOT NULL,
+  uploaded_by TEXT NOT NULL REFERENCES actors(id), created_at TEXT NOT NULL,
+  CHECK ((project_id IS NULL) != (record_id IS NULL)));
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
   record_id UNINDEXED, title, summary, body, tags, tokenize='trigram');
 """
 
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[A-Fa-f0-9]{64,}|[A-Za-z0-9+/=_-]{40,})")
+
+# Attachments: small deliverables/documents only (large files stay as
+# links). Scripts upload/download them so file content never passes
+# through an agent chat. Extension allowlist is the safe side: no
+# executables, installers or shell scripts.
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+ALLOWED_ATTACHMENT_EXTS = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".py", ".js", ".ts",
+    ".css", ".html", ".xml", ".yaml", ".yml", ".toml", ".ini",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
+    ".pdf", ".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods",
+    ".mp3", ".wav", ".ogg", ".mp4", ".webm",
+}
 
 
 def now():
@@ -91,14 +110,18 @@ class KBError(Exception):
 
 
 class KB:
-    def __init__(self, path, node_id="ha"):
+    def __init__(self, path, node_id="ha", files_dir=None):
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.node_id = node_id
+        # Attachment bodies live next to the DB (add-on: /data/files).
+        self.files_dir = files_dir or os.path.join(
+            os.path.dirname(os.path.abspath(path)), "files")
 
     def init(self):
         self.db.executescript(SCHEMA)
+        os.makedirs(self.files_dir, exist_ok=True)
         self.db.commit()
 
     # ---------- 認証 ----------
@@ -298,6 +321,12 @@ class KB:
                         (project_id,))
         self.db.execute("UPDATE proposals SET project_id=NULL WHERE project_id=?",
                         (project_id,))
+        # Attachments belong to the project: delete bodies and rows.
+        for a in self.db.execute(
+                "SELECT id FROM attachments WHERE project_id=?", (project_id,)):
+            self._unlink_attachment(a["id"])
+        self.db.execute("DELETE FROM attachments WHERE project_id=?",
+                        (project_id,))
         self.db.execute("DELETE FROM project_contributors WHERE project_id=?",
                         (project_id,))
         self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
@@ -356,6 +385,8 @@ class KB:
         self.db.execute("UPDATE records SET project_id=? WHERE project_id=?",
                         (target_id, source_id))
         self.db.execute("UPDATE proposals SET project_id=? WHERE project_id=?",
+                        (target_id, source_id))
+        self.db.execute("UPDATE attachments SET project_id=? WHERE project_id=?",
                         (target_id, source_id))
         if dst["scope"] == "family":
             excluded = (self._excluded_ids(source_id)
@@ -578,10 +609,15 @@ class KB:
     def project_upsert(self, key, title, scope, status="active", current="", next_="",
                        blocker="", project_id=None, base_revision_no=None,
                        deliverable_url=None, deliverable_summary=None, owner_actor_id=None,
-                       owner_display=None, excluded_actors=None):
+                       owner_display=None, excluded_actors=None,
+                       discord_thread_url=None, repo_url=None):
         actor = self.auth(key, "kb:report")
         new_owner = self._resolve_actor_ref(owner_actor_id, owner_display)
         excluded_ids = self._resolve_actor_list(excluded_actors, "excluded_actors")
+        for field, value in (("discord_thread_url", discord_thread_url),
+                             ("repo_url", repo_url)):
+            if value and not str(value).startswith(("https://", "http://")):
+                raise KBError(f"400: {field} は http(s) URL で指定してください")
         if excluded_ids is not None and scope != "family":
             raise KBError("400: 除外指定は家族共通プロジェクトのみです")
         if project_id is None:
@@ -594,10 +630,13 @@ class KB:
             pid = str(uuid.uuid4())
             self.db.execute(
                 "INSERT INTO projects(id,title,scope,owner_actor_id,status,current,next,blocker,"
-                "deliverable_url,deliverable_summary,created_at,updated_by,updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "deliverable_url,deliverable_summary,discord_thread_url,repo_url,"
+                "created_at,updated_by,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (pid, title, scope, owner, status, current, next_, blocker,
-                 deliverable_url, deliverable_summary, now(), actor, now()))
+                 deliverable_url, deliverable_summary,
+                 discord_thread_url or None, repo_url or None,
+                 now(), actor, now()))
             if scope == "family":
                 # Everyone participates by default; only exclusions are set.
                 if excluded_ids is not None:
@@ -632,13 +671,18 @@ class KB:
             self.db.commit()
             raise KBError(f"競合: 現在の版は {p['revision_no']} です。再確認してください")
         new_rev = p["revision_no"] + 1
+        # discord_thread_url/repo_url: None keeps the stored value (so a
+        # progress-only update never wipes links); "" clears it.
+        new_discord = p["discord_thread_url"] if discord_thread_url is None \
+            else (discord_thread_url or None)
+        new_repo = p["repo_url"] if repo_url is None else (repo_url or None)
         self.db.execute(
             "UPDATE projects SET title=?, scope=?, status=?, current=?, next=?, blocker=?,"
-            " deliverable_url=?, deliverable_summary=?, owner_actor_id=?, revision_no=?,"
-            " updated_by=?, updated_at=? WHERE id=?",
+            " deliverable_url=?, deliverable_summary=?, discord_thread_url=?, repo_url=?,"
+            " owner_actor_id=?, revision_no=?, updated_by=?, updated_at=? WHERE id=?",
             (title, scope, status, current, next_, blocker, deliverable_url,
-             deliverable_summary, new_owner or p["owner_actor_id"], new_rev, actor, now(),
-             project_id))
+             deliverable_summary, new_discord, new_repo,
+             new_owner or p["owner_actor_id"], new_rev, actor, now(), project_id))
         if scope == "family":
             if excluded_ids is not None:
                 self._apply_exclusions(project_id, excluded_ids, actor)
@@ -713,7 +757,184 @@ class KB:
                 "records": q("SELECT COUNT(*) FROM records WHERE status='approved'"),
                 "projects": q("SELECT COUNT(*) FROM projects"),
                 "pending_proposals": q("SELECT COUNT(*) FROM proposals WHERE status='pending'"),
+                "attachments": q("SELECT COUNT(*) FROM attachments"),
                 "activity": q("SELECT COUNT(*) FROM activity_log")}
+
+    # ---------- 添付ファイル ----------
+    # Bodies are stored under files_dir named by attachment id (never by
+    # the user-supplied filename), so path traversal is impossible by
+    # construction; the original filename is metadata only.
+    def _attachment_path(self, attachment_id):
+        if not re.fullmatch(r"[0-9a-f-]{36}", attachment_id or ""):
+            raise KBError("400: 添付idが不正です")
+        return os.path.join(self.files_dir, attachment_id)
+
+    def _unlink_attachment(self, attachment_id):
+        try:
+            os.unlink(self._attachment_path(attachment_id))
+        except (FileNotFoundError, KBError):
+            pass
+
+    @staticmethod
+    def _validate_filename(filename):
+        name = (filename or "").strip()
+        if (not name or len(name) > 200 or "/" in name or "\\" in name
+                or name in (".", "..") or name.startswith(".")
+                or any(ord(c) < 32 for c in name)):
+            raise KBError("400: ファイル名が不正です")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in ALLOWED_ATTACHMENT_EXTS:
+            raise KBError(f"400: この拡張子は添付できません: {ext or '(なし)'}")
+        return name, ext
+
+    def _check_attach_target(self, actor_id, project_id, record_id):
+        """Validate target + write permission for an upload."""
+        if bool(project_id) == bool(record_id):
+            raise KBError("400: project_id と record_id のどちらか一方を指定してください")
+        if project_id:
+            self._can_write_project(actor_id, project_id)  # owner/参加者のみ
+            return
+        rec = self.db.execute("SELECT * FROM records WHERE id=?",
+                              (record_id,)).fetchone()
+        if not rec:
+            raise KBError("レコードが見つかりません")
+        if rec["project_id"]:
+            self._can_write_project(actor_id, rec["project_id"])
+
+    def _check_not_excluded(self, actor_id, project_id):
+        if project_id and actor_id in self._excluded_ids(project_id):
+            raise KBError("403: このプロジェクトからは除外されています")
+
+    def _store_attachment(self, actor_id, filename, data, project_id=None,
+                          record_id=None):
+        """Shared store path for API and Ingress uploads. Caller checked
+        permissions and size; filename is validated here."""
+        name, ext = self._validate_filename(filename)
+        if not data:
+            raise KBError("400: ファイルが空です")
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise KBError(
+                f"400: ファイルが大きすぎます（上限{MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB）")
+        aid = str(uuid.uuid4())
+        digest = hashlib.sha256(data).hexdigest()
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        os.makedirs(self.files_dir, exist_ok=True)
+        tmp = self._attachment_path(aid) + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, self._attachment_path(aid))
+        try:
+            self.db.execute(
+                "INSERT INTO attachments VALUES(?,?,?,?,?,?,?,?,?)",
+                (aid, project_id, record_id, name, len(data), digest, mime,
+                 actor_id, now()))
+        except Exception:
+            self._unlink_attachment(aid)
+            raise
+        target = project_id or record_id
+        self._activity(actor_id, "post",
+                       f"添付: {name}（{len(data)} bytes）",
+                       project_id, record_id)
+        self._log_change("attachment", aid, "upsert",
+                         {"filename": name, "size": len(data),
+                          "sha256": digest, "project_id": project_id,
+                          "record_id": record_id})
+        self.db.commit()
+        return {"attachment_id": aid, "filename": name, "size": len(data),
+                "sha256": digest, "mime": mime}
+
+    def attach(self, key, filename, content_b64, project_id=None, record_id=None):
+        actor = self.auth(key, "kb:report")
+        self._check_attach_target(actor, project_id, record_id)
+        try:
+            data = base64.b64decode(content_b64 or "", validate=True)
+        except Exception:
+            raise KBError("400: content_b64 がbase64として不正です")
+        return self._store_attachment(actor, filename, data,
+                                      project_id, record_id)
+
+    def attach_as(self, actor_id, filename, data, project_id=None, record_id=None):
+        """Upload from the Ingress UI (human admin)."""
+        self._require_actor(actor_id)
+        self._check_attach_target(actor_id, project_id, record_id)
+        return self._store_attachment(actor_id, filename, data,
+                                      project_id, record_id)
+
+    def _attachment_rows(self, project_id=None, record_id=None, attachment_id=None):
+        where, params = ["1=1"], []
+        if project_id:
+            where.append("a.project_id=?"); params.append(project_id)
+        if record_id:
+            where.append("a.record_id=?"); params.append(record_id)
+        if attachment_id:
+            where.append("a.id=?"); params.append(attachment_id)
+        rows = self.db.execute(
+            "SELECT a.id, a.project_id, a.record_id, a.filename, a.size,"
+            " a.sha256, a.mime, a.created_at, ac.display_name AS uploader"
+            " FROM attachments a JOIN actors ac ON ac.id=a.uploaded_by"
+            " WHERE " + " AND ".join(where) + " ORDER BY a.created_at",
+            params).fetchall()
+        return [dict(r) for r in rows]
+
+    def attachments(self, key, project_id=None, record_id=None, attachment_id=None):
+        actor = self.auth(key, "kb:read")
+        if not (project_id or record_id or attachment_id):
+            raise KBError("400: project_id / record_id / attachment_id のいずれかが必要です")
+        self._check_not_excluded(actor, project_id)
+        rows = self._attachment_rows(project_id, record_id, attachment_id)
+        if attachment_id:
+            if not rows:
+                raise KBError("添付が見つかりません")
+            self._check_not_excluded(actor, rows[0]["project_id"])
+        return {"attachments": rows}
+
+    def fetch_attachment(self, key, attachment_id):
+        actor = self.auth(key, "kb:read")
+        rows = self._attachment_rows(attachment_id=attachment_id)
+        if not rows:
+            raise KBError("添付が見つかりません")
+        meta = rows[0]
+        self._check_not_excluded(actor, meta["project_id"])
+        return meta, self._read_attachment_bytes(meta)
+
+    def _read_attachment_bytes(self, meta):
+        try:
+            with open(self._attachment_path(meta["id"]), "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            raise KBError("添付ファイル本体が見つかりません")
+        if hashlib.sha256(data).hexdigest() != meta["sha256"]:
+            raise KBError("添付ファイルのSHA-256が一致しません")
+        return data
+
+    def fetch_attachment_as(self, attachment_id):
+        """Download from the Ingress UI (HA login is the gate)."""
+        rows = self._attachment_rows(attachment_id=attachment_id)
+        if not rows:
+            raise KBError("添付が見つかりません")
+        return rows[0], self._read_attachment_bytes(rows[0])
+
+    def list_attachments(self, project_id=None, record_id=None):
+        """Metadata for the Ingress UI."""
+        return self._attachment_rows(project_id=project_id, record_id=record_id)
+
+    def delete_attachment_as(self, actor_id, attachment_id):
+        """Delete an attachment (Ingress admin only; no API key can)."""
+        self._require_actor(actor_id)
+        rows = self._attachment_rows(attachment_id=attachment_id)
+        if not rows:
+            raise KBError("添付が見つかりません")
+        meta = rows[0]
+        self.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
+        self._unlink_attachment(attachment_id)
+        self._activity(actor_id, "correct",
+                       f"添付削除: {meta['filename']}",
+                       meta["project_id"], meta["record_id"])
+        self._log_change("attachment", attachment_id, "delete",
+                         {"filename": meta["filename"]})
+        self.db.commit()
+        return {"deleted_attachment_id": attachment_id,
+                "filename": meta["filename"]}
 
     # ---------- phase 2 additions ----------
     def list_actors(self):
@@ -844,7 +1065,8 @@ class KB:
         else:
             contributors = [dict(r) for r in contribs if r["role"] == "contributor"]
         return {"project": dict(row), "activity": [dict(r) for r in acts],
-                "contributors": contributors, "excluded": excluded}
+                "contributors": contributors, "excluded": excluded,
+                "attachments": self._attachment_rows(project_id=project_id)}
 
     def stale_projects(self, days=14):
         rows = self.db.execute(
@@ -927,12 +1149,14 @@ class KB:
             else:
                 self.db.execute(
                     "INSERT INTO projects(id,title,scope,owner_actor_id,status,current,next,"
-                    "blocker,deliverable_url,deliverable_summary,created_at,updated_by,updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "blocker,deliverable_url,deliverable_summary,discord_thread_url,repo_url,"
+                    "created_at,updated_by,updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (pid, pr["title"], pr.get("scope", "family"), owner,
                      pr.get("status", "active"), pr.get("current", ""), pr.get("next", ""),
                      pr.get("blocker", ""), pr.get("deliverable_url"),
-                     pr.get("deliverable_summary"), now(), approver_actor_id, now()))
+                     pr.get("deliverable_summary"), pr.get("discord_thread_url"),
+                     pr.get("repo_url"), now(), approver_actor_id, now()))
                 self._log_change("project", pid, "upsert",
                                  {"title": pr["title"], "scope": pr.get("scope", "family"),
                                   "revision_no": 1, "owner_actor_id": owner,
@@ -1015,14 +1239,29 @@ class KB:
                 " JOIN actors a ON a.id=p.owner_actor_id ORDER BY p.scope, p.title"):
             lines.append(f"- [{p['scope']}/{p['status']}] {p['title']} owner={p['owner']}"
                          f" current={p['current']} next={p['next']}"
-                         + (f" blocker={p['blocker']}" if p["blocker"] else ""))
+                         + (f" blocker={p['blocker']}" if p["blocker"] else "")
+                         + (f" discord={p['discord_thread_url']}"
+                            if p["discord_thread_url"] else "")
+                         + (f" repo={p['repo_url']}" if p["repo_url"] else ""))
+        lines += ["", "# Attachments (metadata only)", ""]
+        for a in self.db.execute(
+                "SELECT a.filename, a.size, a.sha256, a.mime, a.created_at,"
+                " p.title AS project, r.title AS record,"
+                " ac.display_name AS uploader FROM attachments a"
+                " LEFT JOIN projects p ON p.id=a.project_id"
+                " LEFT JOIN records r ON r.id=a.record_id"
+                " JOIN actors ac ON ac.id=a.uploaded_by ORDER BY a.created_at"):
+            lines.append(f"- {a['filename']} ({a['size']} bytes, {a['mime']},"
+                         f" sha256={a['sha256']}) project={a['project'] or '-'}"
+                         f" record={a['record'] or '-'} by={a['uploader']}"
+                         f" at={a['created_at']}")
         return "\n".join(lines) + "\n"
 
 
     def export(self):
         out = {}
         for table in ["actors", "projects", "project_contributors", "records", "revisions",
-                      "proposals", "activity_log"]:
+                      "proposals", "activity_log", "attachments"]:
             out[table] = [dict(r) for r in self.db.execute(f"SELECT * FROM {table}")]
         out["exported_at"] = now()
         return out

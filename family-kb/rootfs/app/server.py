@@ -12,8 +12,10 @@ Two listeners:
 Sync endpoints return 501 until the replica phase.
 Standard library only.
 """
+import base64
 import html
 import json
+import re
 import os
 import secrets
 import threading
@@ -21,15 +23,16 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from kb import KB, KBError, sha
+from kb import KB, KBError, MAX_ATTACHMENT_BYTES, sha
 
 DB_PATH = os.environ.get("KB_DB_PATH", "/data/family-kb.db")
 API_PORT = int(os.environ.get("KB_API_PORT", "8768"))
 INGRESS_PORT = int(os.environ.get("KB_INGRESS_PORT", "8099"))
 EXPORT_DIR = os.environ.get("KB_EXPORT_DIR", "/data/export")
+FILES_DIR = os.environ.get("KB_FILES_DIR", "/data/files")
 ISSUABLE_SCOPES = ["kb:read", "kb:propose", "kb:report"]
 
-kb = KB(DB_PATH)
+kb = KB(DB_PATH, files_dir=FILES_DIR)
 kb.init()
 LOCK = threading.RLock()
 CSRF = secrets.token_urlsafe(24)
@@ -46,8 +49,43 @@ def err_status(msg):
     return 400
 
 
+
+def parse_multipart(body, content_type):
+    """Minimal multipart/form-data parser (one file field + text fields).
+
+    Returns (fields dict, files dict name -> (filename, bytes)).
+    """
+    m = re.search(r"boundary=([^;]+)", content_type or "")
+    if not m:
+        raise KBError("400: multipart boundary がありません")
+    boundary = m.group(1).strip().strip('"').encode()
+    fields, files = {}, {}
+    for part in body.split(b"--" + boundary):
+        if part in (b"", b"--", b"--\r\n", b"\r\n"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        head, sep, data = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        disposition = head.decode("utf-8", "replace")
+        name_m = re.search(r'name="([^"]+)"', disposition)
+        if not name_m:
+            continue
+        name = name_m.group(1)
+        file_m = re.search(r'filename="([^"]*)"', disposition)
+        if file_m:
+            if file_m.group(1):
+                files[name] = (file_m.group(1), data)
+        else:
+            fields[name] = data.decode("utf-8", "replace")
+    return fields, files
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "FamilyKB/1.0.5"
+    server_version = "FamilyKB/1.0.6"
 
     def log_message(self, fmt, *args):  # never log keys or bodies
         print(f"{self.command} {urlparse(self.path).path} {args[1] if len(args) > 1 else ''}",
@@ -133,7 +171,9 @@ class Handler(BaseHTTPRequestHandler):
                     deliverable_summary=data.get("deliverable_summary"),
                     owner_actor_id=data.get("owner_actor_id"),
                     owner_display=data.get("owner_display"),
-                    excluded_actors=data.get("excluded_actors"))
+                    excluded_actors=data.get("excluded_actors"),
+                    discord_thread_url=data.get("discord_thread_url"),
+                    repo_url=data.get("repo_url"))
             if op == "kb_activity_add":
                 if not data.get("idempotency_key"):
                     raise KBError("400: idempotency_key が必須です")
@@ -142,6 +182,21 @@ class Handler(BaseHTTPRequestHandler):
                     project_id=data.get("project_id"),
                     evidence_url=data.get("evidence_url"),
                     idempotency_key=data["idempotency_key"])
+            if op == "kb_attach":
+                return kb.attach(key, data.get("filename", ""),
+                                 data.get("content_b64", ""),
+                                 project_id=data.get("project_id"),
+                                 record_id=data.get("record_id"))
+            if op == "kb_attachments":
+                return kb.attachments(key, data.get("project_id"),
+                                      data.get("record_id"),
+                                      data.get("attachment_id"))
+            if op == "kb_fetch":
+                meta, blob = kb.fetch_attachment(key, data.get("attachment_id", ""))
+                return {**meta,
+                        "content_b64": base64.b64encode(blob).decode()}
+            if op == "kb_attachment_delete":
+                raise KBError("403: 添付の削除はHA Ingress画面からのみ行えます")
             if op in ("kb_project_delete", "kb_project_merge"):
                 raise KBError("403: プロジェクトの削除・統合はHA Ingress画面からのみ"
                               "行えます")
@@ -158,7 +213,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.is_ingress:
                 return self.ingress_post(path)
             if path.startswith("/api/"):
-                data = json.loads(self.read_body() or b"{}")
+                limit = (MAX_ATTACHMENT_BYTES * 4 // 3 + 1_000_000
+                         if path == "/api/kb_attach" else 2_000_000)
+                data = json.loads(self.read_body(limit=limit) or b"{}")
                 return self.send_json(200, self.api(path[5:], data))
             self.send_json(404, {"error": "not found"})
         except KBError as e:
@@ -382,6 +439,56 @@ button,.btn{min-height:2.75rem}}
             f"{' selected' if a['id'] == selected else ''}>"
             f"{html.escape(a['display_name'])}</option>" for a in actors)
 
+
+    def attachment_section(self, actors, project_id=None, record_id=None):
+        """Attachment list + upload form for a project/record card."""
+        rows = kb.list_attachments(project_id=project_id, record_id=record_id)
+        items = ""
+        for a in rows:
+            items += (
+                f"<div class='row' style='margin:.35rem 0'>"
+                f"<a href='attachment?id={a['id']}'>{html.escape(a['filename'])}</a>"
+                f"<span class='meta'>{a['size']:,} bytes / "
+                f"{html.escape(a['uploader'])} / {html.escape(a['created_at'][:10])}</span>"
+                f"<details class='danger' style='margin:0'><summary>削除</summary>"
+                f"<div class='inner'><form method='post' action='attachment_delete'>"
+                f"<input type='hidden' name='csrf' value='{CSRF}'>"
+                f"<input type='hidden' name='attachment_id' value='{a['id']}'>"
+                f"<div class='field'><label>操作者</label>"
+                f"<select name='actor_id'>{self.actor_opts(actors)}</select></div>"
+                f"<button class='danger'>削除する</button></form></div></details>"
+                f"</div>")
+        if not items:
+            items = "<p class='meta'>添付はありません</p>"
+        target = (f"<input type='hidden' name='project_id' value='{project_id}'>"
+                  if project_id else
+                  f"<input type='hidden' name='record_id' value='{record_id}'>")
+        return (
+            f"<details><summary>添付ファイル（{len(rows)}件）</summary>"
+            f"<div class='inner'>{items}"
+            f"<form method='post' action='attachment_upload' "
+            f"enctype='multipart/form-data'>"
+            f"<input type='hidden' name='csrf' value='{CSRF}'>{target}"
+            f"<div class='field'><label>操作者</label>"
+            f"<select name='actor_id'>{self.actor_opts(actors)}</select></div>"
+            f"<div class='field'><label>ファイル（上限10MB）</label>"
+            f"<input type='file' name='file' required></div>"
+            f"<button class='secondary'>{self.icon('upload')}添付する</button>"
+            f"</form></div></details>")
+
+    def send_attachment(self, meta, blob):
+        from urllib.parse import quote
+        self.send_response(200)
+        self.send_header("Content-Type", meta["mime"])
+        self.send_header("Content-Length", str(len(blob)))
+        self.send_header(
+            "Content-Disposition",
+            "attachment; filename*=UTF-8''" + quote(meta["filename"]))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        self.end_headers()
+        self.wfile.write(blob)
+
     def ingress_get(self, path, qs):
         # Ingress strips its prefix; paths arrive relative to the app root.
         path = "/" + path.strip("/")
@@ -464,6 +571,7 @@ button,.btn{min-height:2.75rem}}
                         f"</div></form></div>")
                 return self.send_html(200, self.page(p["title"] or "提案", body, active="home"))
             if path == "/records":
+                actors = kb.list_actors()
                 q = qs.get("q", [""])[0].strip()
                 category = qs.get("category", [""])[0].strip()
                 where, params = ["r.status='approved'"], []
@@ -497,7 +605,9 @@ button,.btn{min-height:2.75rem}}
                     f"{html.escape(r['author'] or '')} / rev {r['revision_no']}"
                     f" / 更新 {html.escape(r['updated_at'][:10])}"
                     + (f" / {html.escape(r['tags'])}" if r["tags"] else "")
-                    + "</div></div>" for r in rows)
+                    + "</div>"
+                    + self.attachment_section(actors, record_id=r["id"])
+                    + "</div>" for r in rows)
                 if not rows:
                     cards = "<div class='card empty'>該当する知識レコードはありません</div>"
                 body = (f"<form class='toolbar' method='get' action='records'>"
@@ -625,7 +735,13 @@ button,.btn{min-height:2.75rem}}
                             f"{self.badge(p['status'], 'active' if p['status'] == 'active' else 'done')}"
                             f"</span></div>"
                             f"<dl class='kv'><dt>owner</dt><dd>{html.escape(p['owner'])}</dd>"
-                            f"<dt>現在</dt><dd>{html.escape(p['current'])}</dd>"
+                            + (f"<dt>Discord</dt><dd><a href='{html.escape(p['discord_thread_url'])}'>"
+                               f"{html.escape(p['discord_thread_url'])}</a></dd>"
+                               if p["discord_thread_url"] else "")
+                            + (f"<dt>リポジトリ</dt><dd><a href='{html.escape(p['repo_url'])}'>"
+                               f"{html.escape(p['repo_url'])}</a></dd>"
+                               if p["repo_url"] else "")
+                            + f"<dt>現在</dt><dd>{html.escape(p['current'])}</dd>"
                             f"<dt>次</dt><dd>{html.escape(p['next'])}</dd>"
                             + (f"<dt>ブロッカー</dt><dd>{html.escape(p['blocker'])}</dd>"
                                if p["blocker"] else "")
@@ -636,7 +752,9 @@ button,.btn{min-height:2.75rem}}
                             f" / 更新 {html.escape(p['updated_at'][:16].replace('T', ' '))}</span>"
                             + (self.badge("除外: " + "、".join(excluded), "danger")
                                if excluded else "")
-                            + "</div></div>")
+                            + "</div>"
+                            + self.attachment_section(actors, project_id=p["id"])
+                            + "</div>")
                     if p["scope"] == "family":
                         excluded_ids = kb._excluded_ids(p["id"])
                         checks = "".join(
@@ -755,6 +873,9 @@ button,.btn{min-height:2.75rem}}
                 return self.send_html(200, self.page(
                     "作業履歴", body, active="activity",
                     subtitle="誰が何をやったか（直近100件）"))
+            if path == "/attachment":
+                meta, blob = kb.fetch_attachment_as(qs.get("id", [""])[0])
+                return self.send_attachment(meta, blob)
             if path == "/export.json":
                 return self.send_json(200, kb.export())
             if path == "/export.md":
@@ -770,7 +891,15 @@ button,.btn{min-height:2.75rem}}
 
     def ingress_post(self, path):
         path = "/" + path.strip("/")
-        form = parse_qs(self.read_body(limit=5_000_000).decode())
+        content_type = self.headers.get("Content-Type") or ""
+        if content_type.startswith("multipart/form-data"):
+            fields, files = parse_multipart(
+                self.read_body(limit=MAX_ATTACHMENT_BYTES + 1_000_000),
+                content_type)
+            form = {k: [v] for k, v in fields.items()}
+        else:
+            files = {}
+            form = parse_qs(self.read_body(limit=5_000_000).decode())
         def one(name):
             return form.get(name, [""])[0]
         if one("csrf") != CSRF:
@@ -821,6 +950,25 @@ button,.btn{min-height:2.75rem}}
                     kb.set_exclusions_as(one("actor_id"), one("project_id"),
                                          form.get("excluded", []))
                     return self.send_html(200, self.page("除外を設定しました", "<div class=\'card\'><a class=\'btn secondary\' href=\'projects\'>戻る</a></div>", toast="除外を設定しました"))
+                if path == "/attachment_upload":
+                    if "file" not in files:
+                        raise KBError("400: ファイルが指定されていません")
+                    filename, blob = files["file"]
+                    kb.attach_as(one("actor_id"), filename, blob,
+                                 project_id=one("project_id") or None,
+                                 record_id=one("record_id") or None)
+                    back = "projects" if one("project_id") else "records"
+                    return self.send_html(200, self.page(
+                        "添付しました",
+                        f"<div class='card'><a class='btn secondary' href='{back}'>戻る</a></div>",
+                        toast="添付しました"))
+                if path == "/attachment_delete":
+                    kb.delete_attachment_as(one("actor_id"),
+                                            one("attachment_id"))
+                    return self.send_html(200, self.page(
+                        "添付を削除しました",
+                        "<div class='card'><a class='btn secondary' href='projects'>戻る</a></div>",
+                        toast="添付を削除しました"))
                 if path == "/revoke_key":
                     kb.revoke_key_by_id(one("key_id"))
                     return self.send_html(200, self.page("失効しました", "<div class=\'card\'><a class=\'btn secondary\' href=\'actors\'>戻る</a></div>", toast="失効しました"))

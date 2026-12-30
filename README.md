@@ -45,8 +45,12 @@ is ignored.
 | `kb_activity` | kb:read | who did what |
 | `kb_status` | kb:read | counts, pending, stale projects |
 | `kb_propose` | kb:propose | `idempotency_key` required |
-| `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection; `owner_actor_id` / `owner_display` hands ownership over (current owner only); `excluded_actors` sets participation exclusions (owner only) |
+| `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection; `owner_actor_id` / `owner_display` hands ownership over (current owner only); `excluded_actors` sets participation exclusions (owner only); `discord_thread_url` / `repo_url` set project links (omitted = kept, empty = cleared) |
 | `kb_activity_add` | kb:report | `idempotency_key` required |
+| `kb_attach` | kb:report | base64 file (max 10 MiB, extension allowlist) on a project or record; owner/contributor only |
+| `kb_attachments` | kb:read | attachment metadata only (no content) |
+| `kb_fetch` | kb:read | attachment content as base64 |
+| `kb_attachment_delete` | — | always 403; attachment deletion is Ingress-only (admin) |
 | `kb_approve` / `kb_reject` / `kb_proposals_pending` | — | always 403; approval is Ingress-only, no approve key is issued |
 | `kb_project_delete` / `kb_project_merge` | — | always 403; project deletion and duplicate merging are Ingress-only (admin) |
 | `kb_sync_*` | — | 501 until the replica phase |
@@ -72,6 +76,10 @@ the Ingress UI. Issuable scopes are `kb:read`, `kb:propose`, `kb:report`.
 ## Data and backup
 
 - DB: `/data/family-kb.db` (add-on volume, included in HA backups).
+- Attachments: bodies under `/data/files/` (named by attachment id),
+  metadata in the DB. Small deliverables/documents only — large files
+  stay as links. Scripts should upload/download them so file content
+  never passes through an agent chat.
 - Weekly JSON + Markdown export to `/data/export/`; also downloadable from
   the Ingress UI (`export.json` / `export.md`).
 - Initial seed: paste a seed JSON in the Ingress UI, check the preview and

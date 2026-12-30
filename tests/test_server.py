@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.abspath(APP))
 _tmp = tempfile.mkdtemp()
 os.environ["KB_DB_PATH"] = os.path.join(_tmp, "test.db")
 os.environ["KB_EXPORT_DIR"] = os.path.join(_tmp, "export")
+os.environ["KB_FILES_DIR"] = os.path.join(_tmp, "files")
 import server  # noqa: E402
 
 
@@ -657,6 +658,177 @@ class FamilyKBTest(unittest.TestCase):
             csp = resp.headers.get("Content-Security-Policy", "")
         self.assertIn("default-src 'none'", csp)
         self.assertNotIn("script-src", csp)
+
+    def test_12_attachments_and_project_links(self):
+        import base64
+        import hashlib
+        kb = server.kb
+        # project links: set on create, kept on progress-only update,
+        # cleared with "", invalid scheme rejected
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Attach target", "scope": "family",
+                              "current": "c1",
+                              "discord_thread_url":
+                                  "https://discord.com/channels/1/2",
+                              "repo_url": "https://github.com/example/repo"},
+                             self.key_a)
+        self.assertEqual(code, 200, res)
+        pid = res["project_id"]
+        code, res = self.api("kb_project_get", {"project_id": pid}, self.key_a)
+        self.assertEqual(res["project"]["discord_thread_url"],
+                         "https://discord.com/channels/1/2")
+        self.assertEqual(res["project"]["repo_url"],
+                         "https://github.com/example/repo")
+        self.assertEqual(res["attachments"], [])
+        code, res = self.api("kb_project_upsert",
+                             {"project_id": pid, "title": "Attach target",
+                              "scope": "family", "current": "c2",
+                              "base_revision_no": 1}, self.key_a)
+        self.assertEqual(code, 200, res)
+        code, res = self.api("kb_project_get", {"project_id": pid}, self.key_a)
+        self.assertEqual(res["project"]["discord_thread_url"],
+                         "https://discord.com/channels/1/2")  # not wiped
+        code, res = self.api("kb_project_upsert",
+                             {"project_id": pid, "title": "Attach target",
+                              "scope": "family", "current": "c2",
+                              "discord_thread_url": "javascript:alert(1)"},
+                             self.key_a)
+        self.assertEqual(code, 400, res)
+
+        # upload via API (base64), list metadata, fetch round-trip
+        body = "# 手順\n\n## 準備\n材料をそろえる。\n\n## 実行\nスクリプトで送る。\n".encode()
+        code, res = self.api("kb_attach",
+                             {"filename": "手順メモ.md", "project_id": pid,
+                              "content_b64": base64.b64encode(body).decode()},
+                             self.key_a)
+        self.assertEqual(code, 200, res)
+        aid = res["attachment_id"]
+        self.assertEqual(res["size"], len(body))
+        self.assertEqual(res["sha256"], hashlib.sha256(body).hexdigest())
+        code, res = self.api("kb_attachments", {"project_id": pid}, self.key_b)
+        self.assertEqual(code, 200, res)
+        self.assertEqual([a["filename"] for a in res["attachments"]],
+                         ["手順メモ.md"])
+        self.assertNotIn("content_b64", res["attachments"][0])
+        code, res = self.api("kb_fetch", {"attachment_id": aid}, self.key_ro)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(base64.b64decode(res["content_b64"]), body)
+
+        # record attachment
+        code, res = self.api("kb_search", {"query": "記憶整理"}, self.key_a)
+        rid = res["results"][0]["id"]
+        code, res = self.api("kb_attach",
+                             {"filename": "note.txt", "record_id": rid,
+                              "content_b64": base64.b64encode(b"hello").decode()},
+                             self.key_a)
+        self.assertEqual(code, 200, res)
+        code, res = self.api("kb_attachments", {"record_id": rid}, self.key_a)
+        self.assertEqual(len(res["attachments"]), 1)
+
+        # validation: extension, traversal name, empty, bad base64,
+        # both/neither target, oversize
+        for payload in (
+                {"filename": "evil.exe", "project_id": pid,
+                 "content_b64": base64.b64encode(b"x").decode()},
+                {"filename": "../escape.md", "project_id": pid,
+                 "content_b64": base64.b64encode(b"x").decode()},
+                {"filename": "a.md", "project_id": pid, "content_b64": ""},
+                {"filename": "a.md", "project_id": pid,
+                 "content_b64": "!!!not-base64!!!"},
+                {"filename": "a.md", "project_id": pid, "record_id": rid,
+                 "content_b64": base64.b64encode(b"x").decode()},
+                {"filename": "a.md",
+                 "content_b64": base64.b64encode(b"x").decode()},
+                {"filename": "big.md", "project_id": pid,
+                 "content_b64": base64.b64encode(
+                     b"x" * (10 * 1024 * 1024 + 1)).decode()}):
+            code, res = self.api("kb_attach", payload, self.key_a)
+            self.assertEqual(code, 400, (payload["filename"], res))
+
+        # permissions: read-only key cannot attach; excluded actor cannot
+        # attach/list/fetch; delete is Ingress-only (API 403)
+        code, res = self.api("kb_attach",
+                             {"filename": "a.md", "project_id": pid,
+                              "content_b64": base64.b64encode(b"x").decode()},
+                             self.key_ro)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_attachment_delete",
+                             {"attachment_id": aid}, self.key_a)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Attach excluded", "scope": "family",
+                              "excluded_actors": ["agent-b"]}, self.key_a)
+        self.assertEqual(code, 200, res)
+        epid = res["project_id"]
+        code, res = self.api("kb_attach",
+                             {"filename": "a.md", "project_id": epid,
+                              "content_b64": base64.b64encode(b"x").decode()},
+                             self.key_a)
+        self.assertEqual(code, 200, res)
+        eaid = res["attachment_id"]
+        for op, payload in (("kb_attach", {"filename": "b.md",
+                                           "project_id": epid,
+                                           "content_b64": "eA=="}),
+                            ("kb_attachments", {"project_id": epid}),
+                            ("kb_fetch", {"attachment_id": eaid})):
+            code, res = self.api(op, payload, self.key_b)
+            self.assertEqual(code, 403, (op, res))
+
+        # Ingress: upload (multipart), download, list on project page, delete
+        boundary = "----kbtestboundary"
+        parts = []
+        for name, value in (("csrf", server.CSRF), ("actor_id", self.alice),
+                            ("project_id", pid)):
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                         f"name=\"{name}\"\r\n\r\n{value}\r\n")
+        head = (f"--{boundary}\r\nContent-Disposition: form-data; "
+                f"name=\"file\"; filename=\"ingress.txt\"\r\n"
+                f"Content-Type: text/plain\r\n\r\n").encode()
+        raw = ("".join(parts).encode() + head + b"from ingress"
+               + f"\r\n--{boundary}--\r\n".encode())
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{self.ing_port}/attachment_upload", data=raw,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST")
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+        code, res = self.api("kb_attachments", {"project_id": pid}, self.key_a)
+        names = [a["filename"] for a in res["attachments"]]
+        self.assertIn("ingress.txt", names)
+        iaid = [a["id"] for a in res["attachments"]
+                if a["filename"] == "ingress.txt"][0]
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{self.ing_port}/attachment?id={iaid}")
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            self.assertEqual(resp.read(), b"from ingress")
+            self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+        code, text = req(self.ing_port, "/projects")
+        self.assertIn("添付ファイル", text)
+        self.assertIn("手順メモ.md", text)
+        self.assertIn("https://discord.com/channels/1/2", text)
+        code, text = req(self.ing_port, "/attachment_delete", form={
+            "csrf": server.CSRF, "actor_id": self.alice, "attachment_id": iaid})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_fetch", {"attachment_id": iaid}, self.key_a)
+        self.assertEqual(code, 404, res)
+
+        # merge moves attachments; project delete removes them
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Attach merge dst", "scope": "family"},
+                             self.key_a)
+        dst = res["project_id"]
+        kb.merge_projects_as(self.alice, epid, dst, "duplicate")
+        code, res = self.api("kb_attachments", {"project_id": dst}, self.key_a)
+        self.assertEqual([a["id"] for a in res["attachments"]], [eaid])
+        kb.delete_project_as(self.alice, dst, "cleanup")
+        code, res = self.api("kb_fetch", {"attachment_id": eaid}, self.key_a)
+        self.assertEqual(code, 404, res)
+        # status counts attachments; export carries metadata only
+        code, res = self.api("kb_status", {}, self.key_a)
+        self.assertGreaterEqual(res["attachments"], 2)
+        self.assertIn("attachments", kb.export())
+        self.assertIn("手順メモ.md", kb.export_markdown())
 
 
 if __name__ == "__main__":

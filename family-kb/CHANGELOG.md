@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.6
+
+- File attachments: projects and knowledge records can carry small
+  files (up to 10 MiB, extension allowlist, stored under `/data/files/`
+  named by attachment id). New API operations `kb_attach` (base64,
+  owner/contributor), `kb_attachments` (metadata only) and `kb_fetch`
+  (base64). Attachment deletion is Ingress-only (admin);
+  `kb_attachment_delete` over the API always returns 403. Merging a
+  project moves its attachments; deleting a project removes them.
+  Ingress project/record cards list, upload, download and delete
+  attachments.
+- `kb_project_upsert` now accepts `discord_thread_url` and `repo_url`
+  (http/https only). Omitting them keeps the stored values, so a
+  progress-only update never wipes links; an empty string clears.
+
 ## 1.0.5
 
 - Ingress WebUI redesign: design tokens (CSS variables, neutral
