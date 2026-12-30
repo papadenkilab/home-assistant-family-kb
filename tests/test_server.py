@@ -830,6 +830,22 @@ class FamilyKBTest(unittest.TestCase):
         self.assertIn("attachments", kb.export())
         self.assertIn("手順メモ.md", kb.export_markdown())
 
+    def test_13_status_reports_version(self):
+        code, res = self.api("kb_status", {}, self.key_a)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["version"], server.kb.__class__.__module__ and
+                         __import__("kb").ADDON_VERSION)
+        # constant must match config.yaml and versions.json
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "family-kb", "config.yaml"),
+                  encoding="utf-8") as f:
+            self.assertIn(f'version: "{res["version"]}"', f.read())
+        with open(os.path.join(root, "versions.json"), encoding="utf-8") as f:
+            versions = json.load(f)
+        self.assertEqual(versions["addon"], res["version"])
+        for key in ("integration", "tools", "familypod"):
+            self.assertTrue(versions[key])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

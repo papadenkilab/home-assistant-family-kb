@@ -73,6 +73,8 @@ SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[A-Fa-f0-9]
 # through an agent chat. Extension allowlist is the safe side: no
 # executables, installers or shell scripts.
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+# Keep in sync with config.yaml version (checked by tests).
+ADDON_VERSION = "1.0.7"
 ALLOWED_ATTACHMENT_EXTS = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".py", ".js", ".ts",
     ".css", ".html", ".xml", ".yaml", ".yml", ".toml", ".ini",
@@ -753,7 +755,7 @@ class KB:
     def status(self, key):
         self.auth(key, "kb:read")
         q = lambda s: self.db.execute(s).fetchone()[0]
-        return {"node": self.node_id,
+        return {"node": self.node_id, "version": ADDON_VERSION,
                 "records": q("SELECT COUNT(*) FROM records WHERE status='approved'"),
                 "projects": q("SELECT COUNT(*) FROM projects"),
                 "pending_proposals": q("SELECT COUNT(*) FROM proposals WHERE status='pending'"),

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.7
+
+- `kb_status` now reports the add-on `version`, so clients can tell
+  whether the running add-on is current. A `versions.json` at the
+  repository root lists the latest released versions of the add-on,
+  the integration, the kb.py toolset and FamilyPod.
+
 ## 1.0.6
 
 - File attachments: projects and knowledge records can carry small
