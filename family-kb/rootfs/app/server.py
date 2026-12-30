@@ -141,7 +141,8 @@ class Handler(BaseHTTPRequestHandler):
                 return kb.get_record(key, data["id"])
             if op == "kb_list_recent":
                 return kb.list_recent(key, data.get("since"),
-                                      min(int(data.get("limit", 20)), 50))
+                                      min(int(data.get("limit", 20)), 50),
+                                      bool(data.get("include_deprecated")))
             if op == "kb_projects":
                 return {"projects": kb.projects(key, data.get("scope"), data.get("status"))}
             if op == "kb_project_get":
@@ -165,7 +166,9 @@ class Handler(BaseHTTPRequestHandler):
                     tags=data.get("tags", ""), summary_1line=data.get("summary_1line", ""),
                     source_url=data.get("source_url"), record_id=data.get("record_id"),
                     project_id=data.get("project_id"),
-                    idempotency_key=data["idempotency_key"])
+                    idempotency_key=data["idempotency_key"],
+                    supersedes=(data.get("supersedes")
+                                or data.get("supersedes_record_id")))
             if op == "kb_project_upsert":
                 return kb.project_upsert(
                     key, data.get("title", ""), data.get("scope", "family"),
@@ -208,6 +211,11 @@ class Handler(BaseHTTPRequestHandler):
                               "行えます")
             if op == "kb_proposals_pending":
                 return kb.proposals_pending(key)
+            if op == "kb_deprecate":
+                # Manual expiry of a duplicate/old record. Same gate as
+                # approval substitution: kb:approve scope, reason required.
+                return kb.deprecate(key, data.get("record_id", ""),
+                                    data.get("reason", ""))
             if op in ("kb_approve", "kb_reject"):
                 # Approval substitution: kb:approve scope required (403
                 # without it), reason mandatory. Normally a human approves
@@ -533,6 +541,8 @@ button,.btn{min-height:2.75rem}}
                     f"{html.escape(p['proposer'])}"
                     f"<span>{html.escape(p['created_at'][:10])}</span>"
                     + (self.badge(p["category"]) if p["category"] else "")
+                    + (self.badge(f"置き換え: {p['supersedes_title']}", "warn")
+                       if p["supersedes_record_id"] else "")
                     + "</div>"
                     + (f"<p style='margin:.6rem 0 0'>{html.escape(p['summary_1line'])}</p>"
                        if p["summary_1line"] else "")
@@ -570,7 +580,11 @@ button,.btn{min-height:2.75rem}}
                         + self.badge(p["status"], "pending" if p["status"] == "pending" else "")
                         + "</div>"
                         f"<dl class='kv'><dt>要約</dt><dd>{html.escape(p['summary_1line'] or '')}</dd>"
-                        f"<dt>理由</dt><dd>{html.escape(p['reason'])}</dd></dl>{warn}"
+                        + (f"<dt>置き換え対象</dt><dd>「{html.escape(p['supersedes_title'] or '')}」"
+                           f"（承認すると旧版は失効し、検索・一覧から外れます。"
+                           f"却下なら旧版はそのままです）</dd>"
+                           if p["supersedes_record_id"] else "")
+                        + f"<dt>理由</dt><dd>{html.escape(p['reason'])}</dd></dl>{warn}"
                         f"<pre>{html.escape(p['body_md'])}</pre></div>"
                         f"<div class='card'><h2 style='margin-top:0'>決定</h2>"
                         f"<form method='post' action='decide'>"
@@ -590,7 +604,9 @@ button,.btn{min-height:2.75rem}}
                 actors = kb.list_actors()
                 q = qs.get("q", [""])[0].strip()
                 category = qs.get("category", [""])[0].strip()
-                where, params = ["r.status='approved'"], []
+                show_all = qs.get("show_all", [""])[0] == "1"
+                where = ["1=1"] if show_all else ["r.status='approved'"]
+                params = []
                 if q:
                     where.append("(r.title LIKE ? OR v.summary_1line LIKE ?"
                                  " OR v.body_md LIKE ? OR r.tags LIKE ?)")
@@ -611,10 +627,41 @@ button,.btn{min-height:2.75rem}}
                     f"<option value='{html.escape(c)}'"
                     f"{' selected' if c == category else ''}>{html.escape(c)}</option>"
                     for c in categories)
-                cards = "".join(
+                def record_card(r):
+                    status_badge = ""
+                    if r["status"] == "superseded":
+                        succ = kb.db.execute(
+                            "SELECT title FROM records WHERE id=?",
+                            (r["superseded_by"],)).fetchone()
+                        status_badge = self.badge(
+                            f"置き換え済み → {succ['title'] if succ else ''}",
+                            "deprecated")
+                    elif r["status"] != "approved":
+                        status_badge = self.badge("失効", "deprecated")
+                    deprecate_form = ""
+                    if r["status"] == "approved":
+                        deprecate_form = (
+                            f"<details style='margin-top:.55rem'><summary>"
+                            f"このレコードを失効させる</summary>"
+                            f"<div class='inner'><p class='hint'>"
+                            f"重複・旧版の整理用です。検索・一覧から外れ、"
+                            f"履歴には残ります。</p>"
+                            f"<form method='post' action='record_deprecate'>"
+                            f"<input type='hidden' name='csrf' value='{CSRF}'>"
+                            f"<input type='hidden' name='record_id' "
+                            f"value='{r['id']}'>"
+                            f"<div class='field'><label>理由（必須）</label>"
+                            f"<input name='reason' required></div>"
+                            f"<div class='field'><label>操作者（履歴に記録）"
+                            f"</label><select name='actor_id'>"
+                            f"{self.actor_opts(actors)}</select></div>"
+                            f"<button class='danger'>失効させる</button>"
+                            f"</form></div></details>")
+                    return (
                     f"<div class='card'><div class='spread'>"
                     f"<span class='title'>{html.escape(r['title'])}</span>"
-                    f"{self.badge(r['category'])}</div>"
+                    f"<span class='row'>{status_badge}"
+                    f"{self.badge(r['category'])}</span></div>"
                     + (f"<p style='margin:.55rem 0 0'>{html.escape(r['summary_1line'])}</p>"
                        if r["summary_1line"] else "")
                     + f"<div class='meta' style='margin-top:.55rem'>"
@@ -623,7 +670,9 @@ button,.btn{min-height:2.75rem}}
                     + (f" / {html.escape(r['tags'])}" if r["tags"] else "")
                     + "</div>"
                     + self.attachment_section(actors, record_id=r["id"])
-                    + "</div>" for r in rows)
+                    + deprecate_form
+                    + "</div>")
+                cards = "".join(record_card(r) for r in rows)
                 if not rows:
                     cards = "<div class='card empty'>該当する知識レコードはありません</div>"
                 body = (f"<form class='toolbar' method='get' action='records'>"
@@ -631,6 +680,8 @@ button,.btn{min-height:2.75rem}}
                         f"<input name='q' value='{html.escape(q)}' "
                         f"placeholder='題名・要約・本文・タグで検索' aria-label='検索'></div>"
                         f"<div><select name='category' aria-label='分類'>{cat_opts}</select></div>"
+                        f"<label class='inline'><input type='checkbox' name='show_all' "
+                        f"value='1'{' checked' if show_all else ''}>失効・置き換え済みも表示</label>"
                         f"<button class='secondary' type='submit'>絞り込む</button></form>"
                         f"<p class='meta'>{len(rows)} 件</p>{cards}")
                 return self.send_html(200, self.page(
@@ -981,9 +1032,18 @@ button,.btn{min-height:2.75rem}}
                         return self.send_html(400, self.page("却下には理由が必須です", "", active="home", toast="却下には理由が必須です", error=True))
                     r = kb.decide_as(one("actor_id"), one("id"), approve, note)
                     msg = "承認しました" if approve else "却下しました"
+                    if r.get("superseded_record_id"):
+                        msg += f"（旧版「{r['superseded_title']}」を置き換え）"
                     if r["self_approved"]:
                         msg += "（自己承認として履歴に記録）"
                     return self.send_html(200, self.page(msg, "<div class='card'><a class='btn secondary' href='./'>承認待ちへ戻る</a></div>", active="home", toast=msg))
+                if path == "/record_deprecate":
+                    r = kb.deprecate_as(one("actor_id"), one("record_id"),
+                                        one("reason"))
+                    msg = f"失効しました: {r['title']}"
+                    return self.send_html(200, self.page(
+                        msg, "<div class='card'><a class='btn secondary' href='records'>戻る</a></div>",
+                        active="records", toast=msg))
                 if path == "/add_actor":
                     kb.add_actor(one("person").strip(), one("agent").strip())
                     return self.send_html(200, self.page("登録しました", "<div class=\'card\'><a class=\'btn secondary\' href=\'actors\'>戻る</a></div>", toast="登録しました"))

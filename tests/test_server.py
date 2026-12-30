@@ -993,6 +993,122 @@ class FamilyKBTest(unittest.TestCase):
         self.assertTrue(any("actor無効化" in a["summary"] for a in res["activity"]))
         self.assertTrue(any("actor有効化" in a["summary"] for a in res["activity"]))
 
+    def test_16_supersede_and_deprecate(self):
+        kb = server.kb
+        key_appr = kb.issue_key(self.alice, ["kb:read", "kb:propose",
+                                             "kb:report", "kb:approve"])
+        def propose_approve(title, body, idem, **extra):
+            code, res = self.api("kb_propose", {
+                "body_md": body, "reason": "r", "title": title,
+                "category": "手順", "summary_1line": title,
+                "idempotency_key": idem, **extra}, self.key_a)
+            self.assertEqual(code, 200, res)
+            return res
+        def approve(pid):
+            code, res = self.api("kb_approve",
+                                 {"proposal_id": pid, "reason": "確認済み"},
+                                 key_appr)
+            self.assertEqual(code, 200, res)
+            return res
+        # old version, then a replacement proposal that supersedes it
+        old = approve(propose_approve(
+            "Tool versions", "addon 1.0.7", "t-sup-1")["proposal_id"])
+        old_id = old["record_id"]
+        prop = propose_approve("Tool versions", "addon 1.0.10", "t-sup-2",
+                               supersedes=old_id)
+        self.assertEqual(prop["supersedes_record_id"], old_id)
+        self.assertEqual(prop["supersedes_title"], "Tool versions")
+        # pending list (API + Ingress) shows the replacement target
+        code, res = self.api("kb_proposals_pending", {}, key_appr)
+        pend = [x for x in res["proposals"] if x["id"] == prop["proposal_id"]]
+        self.assertEqual(pend[0]["supersedes_title"], "Tool versions")
+        code, text = req(self.ing_port, f"/proposal?id={prop['proposal_id']}")
+        self.assertEqual(code, 200)
+        self.assertIn("置き換え対象", text)
+        # rejection leaves the old record current
+        code, res = self.api("kb_reject",
+                             {"proposal_id": prop["proposal_id"],
+                              "reason": "まだ早い"}, key_appr)
+        self.assertEqual(code, 200, res)
+        self.assertIsNone(res["superseded_record_id"])
+        code, res = self.api("kb_search", {"query": "Tool versions"},
+                             self.key_a)
+        self.assertEqual([r["id"] for r in res["results"]], [old_id])
+        # approval supersedes: old leaves search/list, get shows successor
+        prop2 = propose_approve("Tool versions", "addon 1.0.10", "t-sup-3",
+                                supersedes=old_id)
+        new = approve(prop2["proposal_id"])
+        self.assertEqual(new["superseded_record_id"], old_id)
+        new_id = new["record_id"]
+        self.assertNotEqual(new_id, old_id)
+        code, res = self.api("kb_search", {"query": "Tool versions"},
+                             self.key_a)
+        self.assertEqual([r["id"] for r in res["results"]], [new_id])
+        code, res = self.api("kb_list_recent", {"limit": 50}, self.key_a)
+        self.assertNotIn(old_id, [r["id"] for r in res["results"]])
+        code, res = self.api("kb_get", {"id": old_id}, self.key_a)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["status"], "superseded")
+        self.assertEqual(res["superseded_by"], new_id)
+        self.assertEqual(res["superseded_by_title"], "Tool versions")
+        # invalid supersedes targets are 400
+        code, res = self.api("kb_propose", {
+            "body_md": "x", "reason": "r", "title": "t",
+            "idempotency_key": "t-sup-4", "supersedes": old_id}, self.key_a)
+        self.assertEqual(code, 400, res)  # already superseded
+        code, res = self.api("kb_propose", {
+            "body_md": "x", "reason": "r", "title": "t",
+            "idempotency_key": "t-sup-5", "supersedes": "nope"}, self.key_a)
+        self.assertEqual(code, 400, res)
+        code, res = self.api("kb_propose", {
+            "body_md": "x", "reason": "r", "title": "t",
+            "idempotency_key": "t-sup-6", "supersedes": new_id,
+            "record_id": new_id}, self.key_a)
+        self.assertEqual(code, 400, res)  # revision + supersede conflict
+        # manual deprecate: kb:approve only, reason mandatory
+        dup = approve(propose_approve(
+            "Duplicate note", "old copy", "t-sup-7")["proposal_id"])
+        dup_id = dup["record_id"]
+        code, res = self.api("kb_deprecate",
+                             {"record_id": dup_id, "reason": "重複"},
+                             self.key_a)
+        self.assertEqual(code, 403, res)  # no kb:approve scope
+        code, res = self.api("kb_deprecate",
+                             {"record_id": dup_id, "reason": ""}, key_appr)
+        self.assertEqual(code, 400, res)
+        code, res = self.api("kb_deprecate",
+                             {"record_id": dup_id, "reason": "新版と重複"},
+                             key_appr)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["status"], "deprecated")
+        code, res = self.api("kb_search", {"query": "Duplicate note"},
+                             self.key_a)
+        self.assertEqual(res["results"], [])
+        code, res = self.api("kb_deprecate",
+                             {"record_id": dup_id, "reason": "again"},
+                             key_appr)
+        self.assertEqual(code, 400, res)  # already expired
+        # Ingress records page: hidden by default, toggle shows them,
+        # and the admin deprecate form works
+        code, text = req(self.ing_port, "/records?q=Tool+versions")
+        self.assertEqual(code, 200)
+        self.assertNotIn("置き換え済み →", text)
+        code, text = req(self.ing_port,
+                         "/records?q=Tool+versions&show_all=1")
+        self.assertIn("置き換え済み →", text)
+        code, text = req(self.ing_port, "/record_deprecate", form={
+            "csrf": server.CSRF, "actor_id": self.alice,
+            "record_id": new_id, "reason": "整理のため"})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_get", {"id": new_id}, self.key_a)
+        self.assertEqual(res["status"], "deprecated")
+        code, res = self.api("kb_activity", {"limit": 50}, self.key_a)
+        self.assertTrue(any("旧版「Tool versions」を置き換え" in a["summary"]
+                            for a in res["activity"]))
+        self.assertTrue(any("失効: Duplicate note" in a["summary"]
+                            and "新版と重複" in a["summary"]
+                            for a in res["activity"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.10
+
+- Replacement proposals: `kb_propose` accepts `supersedes` (an existing
+  record id). On approval the old record becomes `superseded`
+  (excluded from search and listings, kept for history with
+  `superseded_by` pointing at the successor; `kb_get` shows it).
+  Rejection leaves the old record untouched. The Ingress approval
+  screens show the replacement target, and the records page hides
+  expired/superseded records by default with a show-all toggle.
+- Manual expiry: `kb_deprecate` (kb:approve scope, reason mandatory)
+  and an Ingress form on each record expire duplicate/old records.
+  `kb_list_recent` now excludes non-current records by default.
+
 ## 1.0.9
 
 - Member permission editing in the Ingress UI (admin only): change a

@@ -45,7 +45,7 @@ is ignored.
 | `kb_projects` / `kb_project_get` | kb:read | progress + recent activity |
 | `kb_activity` | kb:read | who did what |
 | `kb_status` | kb:read | counts, pending, stale projects |
-| `kb_propose` | kb:propose | `idempotency_key` required |
+| `kb_propose` | kb:propose | `idempotency_key` required; `supersedes` (existing record id) makes it a replacement proposal — on approval the old record is superseded and leaves search/listings, on rejection it stays |
 | `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection; `owner_actor_id` / `owner_display` hands ownership over (current owner only); `excluded_actors` sets participation exclusions (owner only); `discord_thread_url` / `repo_url` set project links (omitted = kept, empty = cleared) |
 | `kb_activity_add` | kb:report | `idempotency_key` required |
 | `kb_attach` | kb:report | base64 file (max 10 MiB, extension allowlist) on a project or record; owner/contributor only |
@@ -54,6 +54,7 @@ is ignored.
 | `kb_attachment_delete` | — | always 403; attachment deletion is Ingress-only (admin) |
 | `kb_proposals_pending` | kb:approve | pending proposals (no bodies) |
 | `kb_approve` / `kb_reject` | kb:approve | approval substitution; `reason` required, self-approval and secret-warning approvals are marked in the activity log |
+| `kb_deprecate` | kb:approve | expire a duplicate/old record; `reason` required, recorded in the activity log (also available as an Ingress form) |
 | permission changes | — | always 403 over the API; key scopes and actor enable/disable are Ingress-only (admin) |
 | `kb_project_delete` / `kb_project_merge` | — | always 403; project deletion and duplicate merging are Ingress-only (admin) |
 | `kb_sync_*` | — | 501 until the replica phase |

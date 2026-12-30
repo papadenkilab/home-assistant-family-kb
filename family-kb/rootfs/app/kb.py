@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS project_contributors(
 CREATE TABLE IF NOT EXISTS records(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL, project_id TEXT REFERENCES projects(id), current_revision_id TEXT,
-  created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  superseded_by TEXT);
 CREATE TABLE IF NOT EXISTS revisions(
   id TEXT PRIMARY KEY, record_id TEXT NOT NULL REFERENCES records(id), revision_no INTEGER NOT NULL,
   parent_hash TEXT, content_hash TEXT NOT NULL, body_md TEXT NOT NULL, summary_1line TEXT NOT NULL,
@@ -43,7 +44,8 @@ CREATE TABLE IF NOT EXISTS proposals(
   title TEXT, category TEXT, tags TEXT, summary_1line TEXT, source_url TEXT,
   body_md TEXT NOT NULL, reason TEXT NOT NULL, proposer_actor_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending', decided_by TEXT, decided_at TEXT, decision_note TEXT,
-  idempotency_key TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
+  idempotency_key TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL,
+  supersedes_record_id TEXT);
 CREATE TABLE IF NOT EXISTS activity_log(
   id TEXT PRIMARY KEY, project_id TEXT, record_id TEXT, actor_id TEXT NOT NULL,
   action TEXT NOT NULL, summary TEXT NOT NULL, evidence_url TEXT,
@@ -74,7 +76,7 @@ SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[A-Fa-f0-9]
 # executables, installers or shell scripts.
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 # Keep in sync with config.yaml version (checked by tests).
-ADDON_VERSION = "1.0.9"
+ADDON_VERSION = "1.0.10"
 # kb:approve is never granted by default: an admin must explicitly check
 # it in the Ingress UI (issue or permission edit). It exists so one
 # designated agent can substitute for human approval when urgent.
@@ -127,6 +129,14 @@ class KB:
 
     def init(self):
         self.db.executescript(SCHEMA)
+        # Columns added after the first release: migrate existing DBs.
+        for table, col in (("records", "superseded_by"),
+                           ("proposals", "supersedes_record_id")):
+            cols = [r[1] for r in self.db.execute(
+                f"PRAGMA table_info({table})")]
+            if col not in cols:
+                self.db.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
         os.makedirs(self.files_dir, exist_ok=True)
         self.db.commit()
 
@@ -537,23 +547,53 @@ class KB:
     # ---------- 知識レコード ----------
     def propose(self, key, body_md, reason, title=None, category=None, tags="",
                 summary_1line="", source_url=None, record_id=None, project_id=None,
-                idempotency_key=None):
+                idempotency_key=None, supersedes=None):
+        """Propose a new record, a revision (record_id), or a replacement.
+
+        With supersedes=<existing record id> the proposal is a new
+        record that, once approved, supersedes the old one: the old
+        record becomes status='superseded' (excluded from search and
+        listings, kept for history with superseded_by pointing at the
+        successor). Rejection leaves the old record untouched.
+        """
         actor = self.auth(key, "kb:propose")
+        if supersedes and record_id:
+            raise KBError("400: record_id（改訂）と supersedes（置き換え）は"
+                          "同時指定できません")
+        supersedes_title = None
+        if supersedes:
+            old = self.db.execute(
+                "SELECT title, status FROM records WHERE id=?",
+                (supersedes,)).fetchone()
+            if not old:
+                raise KBError("400: supersedes の置き換え対象レコードが"
+                              "見つかりません")
+            if old["status"] != "approved":
+                raise KBError("400: supersedes の対象は現行（approved）"
+                              "レコードだけです")
+            supersedes_title = old["title"]
         warnings = ["キーらしき文字列が含まれています。承認者の最終確認が必要です"] if SECRET_RE.search(body_md) else []
         pid = str(uuid.uuid4())
         try:
             self.db.execute(
                 "INSERT INTO proposals(id,record_id,project_id,title,category,tags,summary_1line,"
-                "source_url,body_md,reason,proposer_actor_id,idempotency_key,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "source_url,body_md,reason,proposer_actor_id,idempotency_key,created_at,"
+                "supersedes_record_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (pid, record_id, project_id, title, category, tags, summary_1line, source_url,
-                 body_md, reason, actor, idempotency_key or str(uuid.uuid4()), now()))
+                 body_md, reason, actor, idempotency_key or str(uuid.uuid4()), now(),
+                 supersedes))
         except sqlite3.IntegrityError:
             self.db.rollback()
             return {"duplicate": True, "warnings": warnings}
-        self._activity(actor, "propose", f"提案: {title or record_id}", project_id, record_id)
+        summary = f"提案: {title or record_id}"
+        if supersedes:
+            summary += f"（「{supersedes_title}」を置き換え）"
+        self._activity(actor, "propose", summary, project_id, record_id)
         self.db.commit()
-        return {"proposal_id": pid, "warnings": warnings}
+        return {"proposal_id": pid, "warnings": warnings,
+                "supersedes_record_id": supersedes,
+                "supersedes_title": supersedes_title}
 
     def _decide(self, actor, proposal_id, approve, note="", via="ingress"):
         """Shared approve/reject core for Ingress (human) and API.
@@ -571,6 +611,8 @@ class KB:
             raise KBError("承認待ちの提案が見つかりません")
         self_approved = (p["proposer_actor_id"] == actor)
         secret_warning = bool(SECRET_RE.search(p["body_md"] or ""))
+        superseded_id = None
+        superseded_title = None
         self.db.execute(
             "UPDATE proposals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
             ("approved" if approve else "rejected", actor, now(), note, proposal_id))
@@ -579,7 +621,7 @@ class KB:
             if record_id is None:
                 record_id = str(uuid.uuid4())
                 self.db.execute(
-                    "INSERT INTO records VALUES(?,?,?,?,?,NULL,NULL,?,?,?)",
+                    "INSERT INTO records VALUES(?,?,?,?,?,NULL,NULL,?,?,?,NULL)",
                     (record_id, p["title"], p["category"], p["tags"] or "", "approved",
                      p["proposer_actor_id"], now(), now()))
                 rev_no, parent = 1, None
@@ -606,6 +648,23 @@ class KB:
             self._fts_refresh(record_id)
             self._log_change("record", record_id, "upsert",
                              {"revision_no": rev_no, "content_hash": sha(p["body_md"])})
+            if p["supersedes_record_id"]:
+                old = self.db.execute(
+                    "SELECT title, status FROM records WHERE id=?",
+                    (p["supersedes_record_id"],)).fetchone()
+                if old and old["status"] == "approved":
+                    self.db.execute(
+                        "UPDATE records SET status='superseded',"
+                        " superseded_by=?, updated_at=? WHERE id=?",
+                        (record_id, now(), p["supersedes_record_id"]))
+                    self.db.execute(
+                        "DELETE FROM records_fts WHERE record_id=?",
+                        (p["supersedes_record_id"],))
+                    self._log_change(
+                        "record", p["supersedes_record_id"], "supersede",
+                        {"superseded_by": record_id, "title": old["title"]})
+                    superseded_id = p["supersedes_record_id"]
+                    superseded_title = old["title"]
         summary = ("承認" if approve else "却下") + f": {p['title'] or record_id}"
         if via == "api":
             summary += "（承認代替API）"
@@ -613,6 +672,8 @@ class KB:
             summary += "（自己承認）"
         if secret_warning:
             summary += "（秘密情報警告あり）"
+        if superseded_id:
+            summary += f"（旧版「{superseded_title}」を置き換え）"
         if note:
             summary += f" 理由: {note}"
         self._activity(actor, "approve" if approve else "reject", summary,
@@ -621,7 +682,9 @@ class KB:
         return {"proposal_id": proposal_id, "record_id": record_id,
                 "status": "approved" if approve else "rejected",
                 "self_approved": self_approved,
-                "secret_warning": secret_warning}
+                "secret_warning": secret_warning,
+                "superseded_record_id": superseded_id,
+                "superseded_title": superseded_title}
 
     def decide(self, key, proposal_id, approve, note=""):
         """Approve/reject via API. Requires the kb:approve scope, which an
@@ -638,17 +701,51 @@ class KB:
         return {"proposals": [
             {k: r[k] for k in ("id", "title", "category", "tags",
                                "summary_1line", "reason", "proposer",
-                               "created_at", "record_id", "project_id")}
+                               "created_at", "record_id", "project_id",
+                               "supersedes_record_id", "supersedes_title")}
             | {"secret_warning": bool(SECRET_RE.search(r["body_md"] or ""))}
             for r in rows]}
 
-    def deprecate(self, key, record_id, reason):
-        actor = self.auth(key, "kb:approve")
-        self.db.execute("UPDATE records SET status='deprecated', updated_at=? WHERE id=?",
-                        (now(), record_id))
-        self._log_change("record", record_id, "deprecate", {"reason": reason})
-        self._activity(actor, "judge", f"失効: {record_id} 理由: {reason}", record_id=record_id)
+    def _deprecate(self, actor, record_id, reason, via="ingress"):
+        """Expire a record manually (duplicate/old version cleanup).
+
+        The record stays for history but leaves search and listings.
+        Reason is mandatory; the actor and reason go to the activity
+        log. Used by the Ingress UI (admin) and by the kb:approve API.
+        """
+        reason = (reason or "").strip()
+        if not reason:
+            raise KBError("400: 失効には理由が必須です")
+        row = self.db.execute("SELECT title, status FROM records WHERE id=?",
+                              (record_id,)).fetchone()
+        if not row:
+            raise KBError("レコードが見つかりません")
+        if row["status"] != "approved":
+            raise KBError(f"400: 既に現行ではありません（status={row['status']}）")
+        self.db.execute(
+            "UPDATE records SET status='deprecated', updated_at=? WHERE id=?",
+            (now(), record_id))
+        self.db.execute("DELETE FROM records_fts WHERE record_id=?",
+                        (record_id,))
+        self._log_change("record", record_id, "deprecate",
+                         {"reason": reason, "title": row["title"]})
+        summary = f"失効: {row['title']} 理由: {reason}"
+        if via == "api":
+            summary += "（承認代替API）"
+        self._activity(actor, "judge", summary, record_id=record_id)
         self.db.commit()
+        return {"record_id": record_id, "title": row["title"],
+                "status": "deprecated"}
+
+    def deprecate(self, key, record_id, reason):
+        """Expire via API. Requires kb:approve (the designated key)."""
+        actor = self.auth(key, "kb:approve")
+        return self._deprecate(actor, record_id, reason, via="api")
+
+    def deprecate_as(self, operator_id, record_id, reason):
+        """Expire from the Ingress UI (admin operation)."""
+        self._require_actor(operator_id)
+        return self._deprecate(operator_id, record_id, reason)
 
     def search(self, key, query="", category=None, include_deprecated=False,
                limit=20, tags=None):
@@ -723,7 +820,14 @@ class KB:
             (record_id,)).fetchone()
         if not row:
             raise KBError("レコードが見つかりません")
-        return dict(row)
+        out = dict(row)
+        out["superseded_by_title"] = None
+        if out.get("superseded_by"):
+            succ = self.db.execute(
+                "SELECT title FROM records WHERE id=?",
+                (out["superseded_by"],)).fetchone()
+            out["superseded_by_title"] = succ["title"] if succ else None
+        return out
 
     def _actor_display(self, actor_id):
         row = self.db.execute("SELECT display_name FROM actors WHERE id=?",
@@ -1110,15 +1214,20 @@ class KB:
 
     def pending_proposals(self):
         rows = self.db.execute(
-            "SELECT p.*, a.display_name AS proposer FROM proposals p"
+            "SELECT p.*, a.display_name AS proposer,"
+            " sr.title AS supersedes_title FROM proposals p"
             " JOIN actors a ON a.id=p.proposer_actor_id"
+            " LEFT JOIN records sr ON sr.id=p.supersedes_record_id"
             " WHERE p.status='pending' ORDER BY p.created_at").fetchall()
         return [dict(r) for r in rows]
 
     def get_proposal(self, proposal_id):
         row = self.db.execute(
-            "SELECT p.*, a.display_name AS proposer FROM proposals p"
-            " JOIN actors a ON a.id=p.proposer_actor_id WHERE p.id=?",
+            "SELECT p.*, a.display_name AS proposer,"
+            " sr.title AS supersedes_title FROM proposals p"
+            " JOIN actors a ON a.id=p.proposer_actor_id"
+            " LEFT JOIN records sr ON sr.id=p.supersedes_record_id"
+            " WHERE p.id=?",
             (proposal_id,)).fetchone()
         return dict(row) if row else None
 
@@ -1127,9 +1236,11 @@ class KB:
         self._require_actor(actor_id)
         return self._decide(actor_id, proposal_id, approve, note, via="ingress")
 
-    def list_recent(self, key, since=None, limit=20):
+    def list_recent(self, key, since=None, limit=20,
+                    include_deprecated=False):
         self.auth(key, "kb:read")
-        where, params = ["1=1"], []
+        where = ["1=1"] if include_deprecated else ["r.status='approved'"]
+        params = []
         if since:
             where.append("r.updated_at>=?"); params.append(since)
         rows = self.db.execute(
@@ -1296,7 +1407,7 @@ class KB:
                 continue
             author = resolve(rec.get("author_display")) or approver_actor_id
             self.db.execute(
-                "INSERT INTO records VALUES(?,?,?,?,?,?,NULL,?,?,?)",
+                "INSERT INTO records VALUES(?,?,?,?,?,?,NULL,?,?,?,NULL)",
                 (rid, rec["title"], rec["category"], rec.get("tags", ""), "approved",
                  project_ids.get(rec.get("project_id")), author, now(), now()))
             vid = det("revision", rec["id"] + ":1")
