@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.4
+
+- Project deletion and duplicate merging from the Ingress project screen
+  (admin only, confirmation checkbox; deletion requires a reason).
+  `kb_project_delete` / `kb_project_merge` over the API always return 403.
+- Merge moves activity history, linked records/proposals, contributors and
+  exclusions to the target project and deletes the source. The target's
+  progress text and owner are kept; the source's progress is recorded in
+  the activity log. Exclusions are unioned (exclusion wins), except the
+  target owner is never excluded.
+- Deletion removes the project and its contributor rows, clears project
+  links on records/proposals, and keeps activity history with the deletion
+  itself recorded in the activity and change logs.
+
 ## 1.0.3
 
 - Exclusion-based participation: every registered actor is automatically a

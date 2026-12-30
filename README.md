@@ -48,6 +48,7 @@ is ignored.
 | `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection; `owner_actor_id` / `owner_display` hands ownership over (current owner only); `excluded_actors` sets participation exclusions (owner only) |
 | `kb_activity_add` | kb:report | `idempotency_key` required |
 | `kb_approve` / `kb_reject` / `kb_proposals_pending` | — | always 403; approval is Ingress-only, no approve key is issued |
+| `kb_project_delete` / `kb_project_merge` | — | always 403; project deletion and duplicate merging are Ingress-only (admin) |
 | `kb_sync_*` | — | 501 until the replica phase |
 
 Participation is exclusion-based: every registered actor is automatically
@@ -56,6 +57,14 @@ owner or a contributor. Only exclusions are specified — per project, by
 the owner, via `excluded_actors` in `kb_project_upsert` or the Ingress
 project screen. Excluded actors get 403 and stay excluded across seed
 re-imports. Personal-shared projects are unaffected.
+
+Duplicate or mistaken projects can be merged or deleted from the Ingress
+project screen (admin only, with confirmation; deletion requires a reason).
+Merging moves activity history, contributors and exclusions to the target
+project — exclusions are unioned, except the target owner is never
+excluded — and keeps the target's progress text and owner; the source
+project's progress is preserved in the activity log. Deletion removes the
+project but keeps its activity history.
 
 Keys are stored as SHA-256 hashes only and can be revoked individually in
 the Ingress UI. Issuable scopes are `kb:read`, `kb:propose`, `kb:report`.

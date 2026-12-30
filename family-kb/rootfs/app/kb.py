@@ -278,6 +278,126 @@ class KB:
         self.db.commit()
         return {"project_id": project_id, "excluded_actor_ids": excluded_ids}
 
+    # ---------- プロジェクト削除・統合（管理者のみ、Ingress経由） ----------
+    def _require_actor(self, actor_id):
+        row = self.db.execute(
+            "SELECT id FROM actors WHERE id=? AND status='active'",
+            (actor_id,)).fetchone()
+        if not row:
+            raise KBError("400: 操作者のactorが見つかりません")
+        return row["id"]
+
+    def _remove_project_row(self, project_id):
+        """Drop a project and its contributor rows.
+
+        Knowledge records and pending proposals keep existing with their
+        project link cleared; activity rows are handled by the caller
+        (kept with a cleared link on delete, moved on merge).
+        """
+        self.db.execute("UPDATE records SET project_id=NULL WHERE project_id=?",
+                        (project_id,))
+        self.db.execute("UPDATE proposals SET project_id=NULL WHERE project_id=?",
+                        (project_id,))
+        self.db.execute("DELETE FROM project_contributors WHERE project_id=?",
+                        (project_id,))
+        self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+
+    def delete_project_as(self, actor_id, project_id, reason=""):
+        """Delete a project from the Ingress UI (admin operation).
+
+        No API key can do this. The project and its contributor rows are
+        removed; activity history is kept with the project link cleared,
+        and the deletion itself is recorded in activity/change logs.
+        """
+        self._require_actor(actor_id)
+        reason = (reason or "").strip()
+        if not reason:
+            raise KBError("400: 削除理由が必須です")
+        p = self.db.execute("SELECT * FROM projects WHERE id=?",
+                            (project_id,)).fetchone()
+        if not p:
+            raise KBError("プロジェクトが見つかりません")
+        title = p["title"]
+        self.db.execute(
+            "UPDATE activity_log SET project_id=NULL WHERE project_id=?",
+            (project_id,))
+        self._remove_project_row(project_id)
+        self._activity(actor_id, "correct", f"削除: {title} 理由: {reason}")
+        self._log_change("project", project_id, "delete",
+                         {"title": title, "reason": reason})
+        self.db.commit()
+        return {"deleted_project_id": project_id, "title": title}
+
+    def merge_projects_as(self, actor_id, source_id, target_id, reason=""):
+        """Merge a duplicate project into another (Ingress admin operation).
+
+        Activity history, linked records/proposals, contributors and
+        exclusions move to the target; the source project is deleted.
+        The target's progress text (current/next/blocker) and owner are
+        kept as-is — the source's progress is preserved in the activity
+        log instead of overwriting. Exclusions are unioned (exclusion
+        wins), except the target owner is never excluded.
+        """
+        self._require_actor(actor_id)
+        if source_id == target_id:
+            raise KBError("400: 統合元と統合先が同じプロジェクトです")
+        src = self.db.execute("SELECT * FROM projects WHERE id=?",
+                              (source_id,)).fetchone()
+        if not src:
+            raise KBError("統合元プロジェクトが見つかりません")
+        dst = self.db.execute("SELECT * FROM projects WHERE id=?",
+                              (target_id,)).fetchone()
+        if not dst:
+            raise KBError("統合先プロジェクトが見つかりません")
+        reason = (reason or "").strip()
+        moved_activity = self.db.execute(
+            "UPDATE activity_log SET project_id=? WHERE project_id=?",
+            (target_id, source_id)).rowcount
+        self.db.execute("UPDATE records SET project_id=? WHERE project_id=?",
+                        (target_id, source_id))
+        self.db.execute("UPDATE proposals SET project_id=? WHERE project_id=?",
+                        (target_id, source_id))
+        if dst["scope"] == "family":
+            excluded = (self._excluded_ids(source_id)
+                        | self._excluded_ids(target_id))
+            excluded.discard(dst["owner_actor_id"])  # owner is never excluded
+            self._apply_exclusions(target_id, sorted(excluded), actor_id)
+        else:
+            for c in self.db.execute(
+                    "SELECT actor_id, role FROM project_contributors"
+                    " WHERE project_id=?", (source_id,)):
+                if c["role"] == "contributor":
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO project_contributors"
+                        " VALUES(?,?,?,?,?)",
+                        (target_id, c["actor_id"], "contributor",
+                         actor_id, now()))
+        src_progress = (f"現在={src['current']} 次={src['next']}"
+                        + (f" ブロッカー={src['blocker']}" if src["blocker"] else ""))
+        self._remove_project_row(source_id)
+        new_rev = dst["revision_no"] + 1
+        self.db.execute(
+            "UPDATE projects SET revision_no=?, updated_by=?, updated_at=?"
+            " WHERE id=?", (new_rev, actor_id, now(), target_id))
+        summary = (f"統合: 「{src['title']}」を「{dst['title']}」へ統合"
+                   f"（履歴{moved_activity}件を移行、統合元の進捗: {src_progress}）")
+        if reason:
+            summary += f" 理由: {reason}"
+        self._activity(actor_id, "correct", summary, target_id)
+        self._log_change("project", target_id, "merge",
+                         {"source_project_id": source_id,
+                          "source_title": src["title"],
+                          "moved_activity": moved_activity,
+                          "revision_no": new_rev, "reason": reason})
+        self._log_change("project", source_id, "delete",
+                         {"title": src["title"],
+                          "reason": f"「{dst['title']}」へ統合"})
+        self.db.commit()
+        return {"source_project_id": source_id, "target_project_id": target_id,
+                "moved_activity": moved_activity, "revision_no": new_rev,
+                "excluded": [self._actor_display(a)
+                             for a in sorted(self._excluded_ids(target_id))]}
+
     def _can_write_project(self, actor_id, project_id):
         p = self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         if not p:

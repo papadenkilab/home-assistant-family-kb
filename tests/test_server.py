@@ -510,6 +510,108 @@ class FamilyKBTest(unittest.TestCase):
                               "idempotency_key": "t-excl-ps"}, self.key_b)
         self.assertEqual(code, 403, res)
 
+    def test_10_project_delete_and_merge(self):
+        kb = server.kb
+        # target (owner alice, bob excluded) and duplicate source
+        # (owner bob, alice excluded) with its own history/progress
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Merge target", "scope": "family",
+                              "current": "target current", "next": "target next",
+                              "excluded_actors": ["agent-b"]}, self.key_a)
+        self.assertEqual(code, 200, res)
+        target = res["project_id"]
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Merge target (duplicate)",
+                              "scope": "family", "current": "source current",
+                              "next": "source next", "blocker": "source blocker",
+                              "excluded_actors": ["agent-a"]}, self.key_b)
+        self.assertEqual(code, 200, res)
+        source = res["project_id"]
+        code, res = self.api("kb_activity_add",
+                             {"action": "progress", "summary": "source work",
+                              "project_id": source,
+                              "idempotency_key": "t-merge-1"}, self.key_b)
+        self.assertEqual(code, 200, res)
+        # API cannot delete or merge
+        for op in ("kb_project_delete", "kb_project_merge"):
+            code, res = self.api(op, {"project_id": source,
+                                      "source_id": source,
+                                      "target_id": target}, self.key_a)
+            self.assertEqual(code, 403, (op, res))
+        # Ingress merge requires the confirmation checkbox
+        code, text = req(self.ing_port, "/project_merge", form={
+            "csrf": server.CSRF, "actor_id": self.alice,
+            "source_id": source, "target_id": target, "reason": "duplicate"})
+        self.assertEqual(code, 400)
+        # same-project and unknown-project merges are errors
+        with self.assertRaises(Exception):
+            kb.merge_projects_as(self.alice, target, target)
+        with self.assertRaises(Exception):
+            kb.merge_projects_as(self.alice, "no-such-id", target)
+        with self.assertRaises(Exception):
+            kb.merge_projects_as(self.alice, source, "no-such-id")
+        # merge via Ingress
+        code, text = req(self.ing_port, "/project_merge", form={
+            "csrf": server.CSRF, "actor_id": self.alice,
+            "source_id": source, "target_id": target,
+            "reason": "duplicate registration", "confirm": "yes"})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_projects", {}, self.key_a)
+        titles = [p["title"] for p in res["projects"]]
+        self.assertIn("Merge target", titles)
+        self.assertNotIn("Merge target (duplicate)", titles)
+        code, res = self.api("kb_project_get", {"project_id": target},
+                             self.key_a)
+        # target progress and owner unchanged; source progress kept in history
+        self.assertEqual(res["project"]["current"], "target current")
+        self.assertEqual(res["project"]["next"], "target next")
+        self.assertEqual(res["project"]["owner"], "Alice／agent-a")
+        summaries = [a["summary"] for a in res["activity"]]
+        self.assertTrue(any("source work" in s for s in summaries))
+        self.assertTrue(any("統合" in s and "source current" in s
+                            for s in summaries))
+        # exclusions unioned (exclusion wins), but target owner never excluded:
+        # bob was excluded on target, alice only on source -> only bob stays
+        self.assertEqual([c["display_name"] for c in res["excluded"]],
+                         ["Bob／agent-b"])
+        self.assertIn("Alice／agent-a",
+                      [c["display_name"] for c in res["contributors"]])
+        # delete: reason + confirmation required, history kept
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Delete me", "scope": "family",
+                              "current": "c"}, self.key_a)
+        self.assertEqual(code, 200, res)
+        doomed = res["project_id"]
+        code, res = self.api("kb_activity_add",
+                             {"action": "progress", "summary": "doomed work",
+                              "project_id": doomed,
+                              "idempotency_key": "t-del-1"}, self.key_a)
+        self.assertEqual(code, 200, res)
+        code, text = req(self.ing_port, "/project_delete", form={
+            "csrf": server.CSRF, "actor_id": self.alice,
+            "project_id": doomed, "reason": "mistake"})
+        self.assertEqual(code, 400)  # no confirmation
+        code, text = req(self.ing_port, "/project_delete", form={
+            "csrf": server.CSRF, "actor_id": self.alice,
+            "project_id": doomed, "reason": "", "confirm": "yes"})
+        self.assertEqual(code, 400)  # reason required
+        code, text = req(self.ing_port, "/project_delete", form={
+            "csrf": server.CSRF, "actor_id": self.alice,
+            "project_id": doomed, "reason": "mistake", "confirm": "yes"})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_projects", {}, self.key_a)
+        self.assertNotIn("Delete me", [p["title"] for p in res["projects"]])
+        code, res = self.api("kb_project_get", {"project_id": doomed},
+                             self.key_a)
+        self.assertEqual(code, 404, res)
+        code, res = self.api("kb_activity", {"limit": 100}, self.key_a)
+        summaries = [a["summary"] for a in res["activity"]]
+        self.assertTrue(any("doomed work" in s for s in summaries))
+        self.assertTrue(any(s.startswith("削除: Delete me") for s in summaries))
+        # deleting again is an error, not a silent success
+        with self.assertRaises(Exception):
+            kb.delete_project_as(self.alice, doomed, "again")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

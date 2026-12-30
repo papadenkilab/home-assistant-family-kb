@@ -47,7 +47,7 @@ def err_status(msg):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "FamilyKB/1.0.3"
+    server_version = "FamilyKB/1.0.4"
 
     def log_message(self, fmt, *args):  # never log keys or bodies
         print(f"{self.command} {urlparse(self.path).path} {args[1] if len(args) > 1 else ''}",
@@ -142,6 +142,9 @@ class Handler(BaseHTTPRequestHandler):
                     project_id=data.get("project_id"),
                     evidence_url=data.get("evidence_url"),
                     idempotency_key=data["idempotency_key"])
+            if op in ("kb_project_delete", "kb_project_merge"):
+                raise KBError("403: プロジェクトの削除・統合はHA Ingress画面からのみ"
+                              "行えます")
             if op in ("kb_proposals_pending", "kb_approve", "kb_reject"):
                 raise KBError("403: 承認はHA Ingress画面からのみ行えます。"
                               "承認用APIキーは発行されません")
@@ -302,9 +305,12 @@ class Handler(BaseHTTPRequestHandler):
                     for a in actors)
                 rows = ""
                 forms = ""
-                for p in kb.db.execute(
-                        "SELECT p.*, a.display_name AS owner FROM projects p"
-                        " JOIN actors a ON a.id=p.owner_actor_id ORDER BY p.scope, p.title"):
+                admin_forms = ""
+                projects = kb.db.execute(
+                    "SELECT p.*, a.display_name AS owner FROM projects p"
+                    " JOIN actors a ON a.id=p.owner_actor_id"
+                    " ORDER BY p.scope, p.title").fetchall()
+                for p in projects:
                     excluded = [r["display_name"] for r in kb.db.execute(
                         "SELECT a.display_name FROM project_contributors c"
                         " JOIN actors a ON a.id=c.actor_id"
@@ -335,13 +341,45 @@ class Handler(BaseHTTPRequestHandler):
                             f"<select name='actor_id'>{actor_opts}</select></label><br>"
                             f"除外する参加者: {checks}"
                             f"<button>除外を設定</button></form>")
+                    target_opts = "".join(
+                        f"<option value='{q['id']}'>"
+                        f"{html.escape(q['title'])}（{html.escape(q['scope'])}）</option>"
+                        for q in projects if q["id"] != p["id"])
+                    admin_forms += (
+                        f"<h3>{html.escape(p['title'])}（owner: "
+                        f"{html.escape(p['owner'])}）</h3>"
+                        f"<form method='post' action='project_merge'>"
+                        f"<input type='hidden' name='csrf' value='{CSRF}'>"
+                        f"<input type='hidden' name='source_id' value='{p['id']}'>"
+                        f"<label>操作者 <select name='actor_id'>{actor_opts}</select></label> "
+                        f"<label>統合先 <select name='target_id'>{target_opts}</select></label> "
+                        f"<label>理由 <input name='reason' size='30'></label> "
+                        f"<label><input type='checkbox' name='confirm' value='yes' required>"
+                        f"履歴・参加者を移してこのプロジェクトを消すことを確認</label> "
+                        f"<button>統合する</button></form>"
+                        f"<form method='post' action='project_delete'>"
+                        f"<input type='hidden' name='csrf' value='{CSRF}'>"
+                        f"<input type='hidden' name='project_id' value='{p['id']}'>"
+                        f"<label>操作者 <select name='actor_id'>{actor_opts}</select></label> "
+                        f"<label>削除理由（必須） <input name='reason' size='30' required></label> "
+                        f"<label><input type='checkbox' name='confirm' value='yes' required>"
+                        f"削除を確認（履歴は残ります）</label> "
+                        f"<button>削除する</button></form>")
                 body = ("<p>家族共通プロジェクトは登録済みactor全員が参加者です。"
                         "参加者は指定せず、除外するときだけここで指定します"
                         "（指定・解除はownerのみ）。</p>"
                         "<table><tr><th>区分</th><th>プロジェクト</th><th>owner</th>"
                         "<th>状態</th><th>現在</th><th>次</th><th>ブロッカー</th>"
                         f"<th>除外</th></tr>{rows}</table>"
-                        f"<h2>参加者の除外指定</h2>{forms}")
+                        f"<h2>参加者の除外指定</h2>{forms}"
+                        "<h2>プロジェクトの統合・削除（管理者のみ）</h2>"
+                        "<p>同じ内容を別プロジェクトとして登録した場合は統合してください。"
+                        "作業履歴・参加者・除外設定は統合先へ移り、進捗文とownerは"
+                        "統合先が正になります（統合元の進捗は履歴に残ります）。"
+                        "除外は統合元・統合先のどちらかで除外されていれば除外が優先されます"
+                        "（統合先ownerは除く）。削除・統合はこの画面からのみで、"
+                        "APIからは実行できません。</p>"
+                        f"{admin_forms}")
                 return self.send_html(200, self.page("プロジェクト", body))
             if path == "/activity":
                 rows = ""
@@ -403,6 +441,23 @@ class Handler(BaseHTTPRequestHandler):
                             "チャットやファイルに平文で書かないでください。</p>"
                             f"<pre>{html.escape(key)}</pre><a href='actors'>戻る</a>")
                     return self.send_html(200, self.page("APIキー発行", body))
+                if path == "/project_delete":
+                    if one("confirm") != "yes":
+                        return self.send_html(400, self.page(
+                            "削除の確認が必要です", "<a href='projects'>戻る</a>"))
+                    kb.delete_project_as(one("actor_id"), one("project_id"),
+                                         one("reason"))
+                    return self.send_html(200, self.page(
+                        "削除しました（履歴は残っています）",
+                        "<a href='projects'>戻る</a>"))
+                if path == "/project_merge":
+                    if one("confirm") != "yes":
+                        return self.send_html(400, self.page(
+                            "統合の確認が必要です", "<a href='projects'>戻る</a>"))
+                    kb.merge_projects_as(one("actor_id"), one("source_id"),
+                                         one("target_id"), one("reason"))
+                    return self.send_html(200, self.page(
+                        "統合しました", "<a href='projects'>戻る</a>"))
                 if path == "/project_exclusions":
                     kb.set_exclusions_as(one("actor_id"), one("project_id"),
                                          form.get("excluded", []))
