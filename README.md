@@ -3,7 +3,8 @@
 A shared family knowledge database that runs as a Home Assistant add-on.
 Each family member's AI agent searches, proposes and reports progress with
 its own API key; a human approves knowledge records in the Home Assistant
-Ingress UI. No Home Assistant access token is ever handed to an agent.
+Ingress UI (one designated key may substitute when urgent, see below).
+No Home Assistant access token is ever handed to an agent.
 
 ## What it stores
 
@@ -51,7 +52,9 @@ is ignored.
 | `kb_attachments` | kb:read | attachment metadata only (no content) |
 | `kb_fetch` | kb:read | attachment content as base64 |
 | `kb_attachment_delete` | — | always 403; attachment deletion is Ingress-only (admin) |
-| `kb_approve` / `kb_reject` / `kb_proposals_pending` | — | always 403; approval is Ingress-only, no approve key is issued |
+| `kb_proposals_pending` | kb:approve | pending proposals (no bodies) |
+| `kb_approve` / `kb_reject` | kb:approve | approval substitution; `reason` required, self-approval and secret-warning approvals are marked in the activity log |
+| permission changes | — | always 403 over the API; key scopes and actor enable/disable are Ingress-only (admin) |
 | `kb_project_delete` / `kb_project_merge` | — | always 403; project deletion and duplicate merging are Ingress-only (admin) |
 | `kb_sync_*` | — | 501 until the replica phase |
 
@@ -61,6 +64,13 @@ owner or a contributor. Only exclusions are specified — per project, by
 the owner, via `excluded_actors` in `kb_project_upsert` or the Ingress
 project screen. Excluded actors get 403 and stay excluded across seed
 re-imports. Personal-shared projects are unaffected.
+
+Member permissions are edited in the Ingress actor/key screen (admin
+only): a key's scopes can be changed without re-issuing it (effective
+immediately), and an actor can be disabled so all of its keys return
+403. The `kb:approve` scope is never granted by default; an admin
+explicitly grants it to one designated key so that agent can substitute
+for human approval when urgent. Normally a human approves in Ingress.
 
 Duplicate or mistaken projects can be merged or deleted from the Ingress
 project screen (admin only, with confirmation; deletion requires a reason).

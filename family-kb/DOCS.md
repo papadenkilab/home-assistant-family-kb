@@ -2,8 +2,10 @@
 
 Shared family knowledge DB: approved records, project progress and an
 append-only activity log. Each AI agent uses its own API key
-(`kb:read` / `kb:propose` / `kb:report`); approval happens only in this
-add-on's Web UI (Home Assistant Ingress), and no approval API key exists.
+(`kb:read` / `kb:propose` / `kb:report`); approval normally happens in
+this add-on's Web UI (Home Assistant Ingress). An admin may explicitly
+grant the `kb:approve` scope to one designated key so that agent can
+substitute for human approval when urgent.
 
 ## First setup
 
@@ -24,6 +26,10 @@ add-on's Web UI (Home Assistant Ingress), and no approval API key exists.
 
 - **承認待ち**: pending proposals with body and reason; approve or reject
   (reason required for rejection). Self-approval is recorded as such.
+- **actor・キー**: edit a key's scopes without re-issuing it, or disable
+  an actor so all of its keys return 403. Permission changes are only
+  possible on this screen (admin), never over the API. `kb:approve` is
+  unchecked by default — grant it to one designated key only.
 - **プロジェクト / 作業履歴**: progress and who-did-what views. Family
   projects untouched for 14+ days are listed as needing confirmation.
   Participation is exclusion-based: every registered actor can update

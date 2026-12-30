@@ -74,7 +74,11 @@ SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[A-Fa-f0-9]
 # executables, installers or shell scripts.
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 # Keep in sync with config.yaml version (checked by tests).
-ADDON_VERSION = "1.0.8"
+ADDON_VERSION = "1.0.9"
+# kb:approve is never granted by default: an admin must explicitly check
+# it in the Ingress UI (issue or permission edit). It exists so one
+# designated agent can substitute for human approval when urgent.
+ALL_SCOPES = ("kb:read", "kb:propose", "kb:report", "kb:approve")
 ALLOWED_ATTACHMENT_EXTS = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".py", ".js", ".ts",
     ".css", ".html", ".xml", ".yaml", ".yml", ".toml", ".ini",
@@ -145,7 +149,22 @@ class KB:
         self.db.commit()
         return aid
 
+    @staticmethod
+    def _validate_scopes(scopes):
+        scopes = list(dict.fromkeys(scopes or []))
+        unknown = [s for s in scopes if s not in ALL_SCOPES]
+        if unknown:
+            raise KBError(f"400: 不明なスコープです: {', '.join(unknown)}")
+        if not scopes:
+            raise KBError("400: スコープを1つ以上選んでください")
+        return scopes
+
     def issue_key(self, actor_id, scopes):
+        scopes = self._validate_scopes(scopes)
+        actor = self.db.execute("SELECT id FROM actors WHERE id=?",
+                                (actor_id,)).fetchone()
+        if not actor:
+            raise KBError("400: actorが見つかりません")
         key = "kb_" + secrets.token_urlsafe(32)
         self.db.execute("INSERT INTO api_keys VALUES(?,?,?,?,?,NULL)",
                         (str(uuid.uuid4()), actor_id, sha(key), ",".join(scopes), now()))
@@ -158,12 +177,70 @@ class KB:
         self.db.commit()
         return cur.rowcount > 0
 
+    def set_key_scopes_as(self, operator_id, key_id, scopes):
+        """Change a key's scopes from the Ingress UI (admin operation).
+
+        Takes effect immediately, no re-issue needed. No API key can do
+        this; granting kb:approve here is the explicit admin action that
+        enables approval substitution for that one key.
+        """
+        self._require_actor(operator_id)
+        scopes = self._validate_scopes(scopes)
+        row = self.db.execute(
+            "SELECT k.*, a.display_name AS actor FROM api_keys k"
+            " JOIN actors a ON a.id=k.actor_id WHERE k.id=?",
+            (key_id,)).fetchone()
+        if not row:
+            raise KBError("キーが見つかりません")
+        if row["revoked_at"]:
+            raise KBError("400: 失効済みのキーは編集できません")
+        old = row["scopes"]
+        self.db.execute("UPDATE api_keys SET scopes=? WHERE id=?",
+                        (",".join(scopes), key_id))
+        self._activity(operator_id, "correct",
+                       f"キー権限変更: {row['actor']} {old} → {','.join(scopes)}")
+        self._log_change("api_key", key_id, "upsert",
+                         {"actor_id": row["actor_id"], "scopes": scopes,
+                          "previous_scopes": old.split(",")})
+        self.db.commit()
+        return {"key_id": key_id, "actor": row["actor"], "scopes": scopes}
+
+    def set_actor_status_as(self, operator_id, actor_id, status):
+        """Enable/disable an actor from the Ingress UI (admin operation).
+
+        A disabled actor's keys all return 403 until re-enabled.
+        """
+        self._require_actor(operator_id)
+        if status not in ("active", "disabled"):
+            raise KBError("400: status は active / disabled のどちらかです")
+        row = self.db.execute("SELECT * FROM actors WHERE id=?",
+                              (actor_id,)).fetchone()
+        if not row:
+            raise KBError("actorが見つかりません")
+        if row["status"] == status:
+            return {"actor_id": actor_id, "status": status, "changed": False}
+        self.db.execute("UPDATE actors SET status=? WHERE id=?",
+                        (status, actor_id))
+        if status == "active":
+            self._ensure_actor_projects(actor_id)
+        label = "有効化" if status == "active" else "無効化"
+        self._activity(operator_id, "correct",
+                       f"actor{label}: {row['display_name']}")
+        self._log_change("actor", actor_id, "upsert",
+                         {"status": status, "previous_status": row["status"]})
+        self.db.commit()
+        return {"actor_id": actor_id, "status": status, "changed": True}
+
     def auth(self, key, scope):
         """actorはキーからサーバー側で確定する。本文のactor指定は受け付けない。"""
         row = self.db.execute(
-            "SELECT * FROM api_keys WHERE key_hash=? AND revoked_at IS NULL", (sha(key),)).fetchone()
+            "SELECT k.*, a.status AS actor_status FROM api_keys k"
+            " JOIN actors a ON a.id=k.actor_id"
+            " WHERE k.key_hash=? AND k.revoked_at IS NULL", (sha(key),)).fetchone()
         if not row:
             raise KBError("403: キーが無効または失効しています")
+        if row["actor_status"] != "active":
+            raise KBError("403: このactorは無効化されています")
         if scope not in row["scopes"].split(","):
             raise KBError(f"403: スコープ {scope} がありません")
         return row["actor_id"]
@@ -478,13 +555,22 @@ class KB:
         self.db.commit()
         return {"proposal_id": pid, "warnings": warnings}
 
-    def decide(self, key, proposal_id, approve, note=""):
-        actor = self.auth(key, "kb:approve")
+    def _decide(self, actor, proposal_id, approve, note="", via="ingress"):
+        """Shared approve/reject core for Ingress (human) and API.
+
+        The API path requires a non-empty reason for both approve and
+        reject; self-approval and secret-warning approvals are always
+        marked in the activity log with the decider and the reason.
+        """
+        note = (note or "").strip()
+        if via == "api" and not note:
+            raise KBError("400: 承認・却下には理由が必須です")
         p = self.db.execute("SELECT * FROM proposals WHERE id=? AND status='pending'",
                             (proposal_id,)).fetchone()
         if not p:
             raise KBError("承認待ちの提案が見つかりません")
         self_approved = (p["proposer_actor_id"] == actor)
+        secret_warning = bool(SECRET_RE.search(p["body_md"] or ""))
         self.db.execute(
             "UPDATE proposals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
             ("approved" if approve else "rejected", actor, now(), note, proposal_id))
@@ -502,7 +588,13 @@ class KB:
                     "SELECT v.revision_no, v.content_hash FROM records r"
                     " JOIN revisions v ON v.id=r.current_revision_id WHERE r.id=?",
                     (record_id,)).fetchone()
+                if not cur:
+                    raise KBError("改訂対象のレコードが見つかりません")
                 rev_no, parent = cur["revision_no"] + 1, cur["content_hash"]
+                if p["title"]:
+                    self.db.execute(
+                        "UPDATE records SET title=?, category=?, tags=? WHERE id=?",
+                        (p["title"], p["category"] or "", p["tags"] or "", record_id))
             rid = str(uuid.uuid4())
             self.db.execute(
                 "INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -515,13 +607,40 @@ class KB:
             self._log_change("record", record_id, "upsert",
                              {"revision_no": rev_no, "content_hash": sha(p["body_md"])})
         summary = ("承認" if approve else "却下") + f": {p['title'] or record_id}"
+        if via == "api":
+            summary += "（承認代替API）"
         if self_approved:
             summary += "（自己承認）"
+        if secret_warning:
+            summary += "（秘密情報警告あり）"
         if note:
             summary += f" 理由: {note}"
-        self._activity(actor, "approve" if approve else "reject", summary, p["project_id"], record_id)
+        self._activity(actor, "approve" if approve else "reject", summary,
+                       p["project_id"], record_id)
         self.db.commit()
-        return {"record_id": record_id, "self_approved": self_approved}
+        return {"proposal_id": proposal_id, "record_id": record_id,
+                "status": "approved" if approve else "rejected",
+                "self_approved": self_approved,
+                "secret_warning": secret_warning}
+
+    def decide(self, key, proposal_id, approve, note=""):
+        """Approve/reject via API. Requires the kb:approve scope, which an
+        admin grants explicitly to one designated key in the Ingress UI
+        (approval substitution). Reason is mandatory."""
+        actor = self.auth(key, "kb:approve")
+        return self._decide(actor, proposal_id, approve, note, via="api")
+
+    def proposals_pending(self, key):
+        """List pending proposals. kb:approve scope only, so only the
+        designated approver key can enumerate them over the API."""
+        self.auth(key, "kb:approve")
+        rows = self.pending_proposals()
+        return {"proposals": [
+            {k: r[k] for k in ("id", "title", "category", "tags",
+                               "summary_1line", "reason", "proposer",
+                               "created_at", "record_id", "project_id")}
+            | {"secret_warning": bool(SECRET_RE.search(r["body_md"] or ""))}
+            for r in rows]}
 
     def deprecate(self, key, record_id, reason):
         actor = self.auth(key, "kb:approve")
@@ -1005,56 +1124,8 @@ class KB:
 
     def decide_as(self, actor_id, proposal_id, approve, note=""):
         """Approval by a human via the Ingress UI. No API key is involved."""
-        p = self.db.execute("SELECT * FROM proposals WHERE id=? AND status='pending'",
-                            (proposal_id,)).fetchone()
-        if not p:
-            raise KBError("承認待ちの提案が見つかりません")
-        self_approved = (p["proposer_actor_id"] == actor_id)
-        self.db.execute(
-            "UPDATE proposals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
-            ("approved" if approve else "rejected", actor_id, now(), note, proposal_id))
-        record_id = p["record_id"]
-        if approve:
-            if record_id is None:
-                record_id = str(uuid.uuid4())
-                self.db.execute(
-                    "INSERT INTO records VALUES(?,?,?,?,?,NULL,NULL,?,?,?)",
-                    (record_id, p["title"], p["category"], p["tags"] or "", "approved",
-                     p["proposer_actor_id"], now(), now()))
-                rev_no, parent = 1, None
-            else:
-                cur = self.db.execute(
-                    "SELECT v.revision_no, v.content_hash FROM records r"
-                    " JOIN revisions v ON v.id=r.current_revision_id WHERE r.id=?",
-                    (record_id,)).fetchone()
-                if not cur:
-                    raise KBError("改訂対象のレコードが見つかりません")
-                rev_no, parent = cur["revision_no"] + 1, cur["content_hash"]
-                if p["title"]:
-                    self.db.execute(
-                        "UPDATE records SET title=?, category=?, tags=? WHERE id=?",
-                        (p["title"], p["category"] or "", p["tags"] or "", record_id))
-            rid = str(uuid.uuid4())
-            self.db.execute(
-                "INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (rid, record_id, rev_no, parent, sha(p["body_md"]), p["body_md"],
-                 p["summary_1line"] or "", p["source_url"], p["proposer_actor_id"],
-                 actor_id, now()))
-            self.db.execute(
-                "UPDATE records SET current_revision_id=?, status='approved', updated_at=? WHERE id=?",
-                (rid, now(), record_id))
-            self._fts_refresh(record_id)
-            self._log_change("record", record_id, "upsert",
-                             {"revision_no": rev_no, "content_hash": sha(p["body_md"])})
-        summary = ("承認" if approve else "却下") + f": {p['title'] or record_id}"
-        if self_approved:
-            summary += "（自己承認）"
-        if note:
-            summary += f" 理由: {note}"
-        self._activity(actor_id, "approve" if approve else "reject", summary,
-                       p["project_id"], record_id)
-        self.db.commit()
-        return {"record_id": record_id, "self_approved": self_approved}
+        self._require_actor(actor_id)
+        return self._decide(actor_id, proposal_id, approve, note, via="ingress")
 
     def list_recent(self, key, since=None, limit=20):
         self.auth(key, "kb:read")

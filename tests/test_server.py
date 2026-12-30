@@ -137,7 +137,7 @@ class FamilyKBTest(unittest.TestCase):
         pid = res["proposal_id"]
         code, res = self.api("kb_search", {"query": "New procedure"}, self.key_a)
         self.assertEqual(res["results"], [])
-        # API approval is always refused (no approve key exists)
+        # API approval without the kb:approve scope is refused
         code, res = self.api("kb_approve", {"proposal_id": pid}, self.key_b)
         self.assertEqual(code, 403)
         # Ingress approval
@@ -228,9 +228,10 @@ class FamilyKBTest(unittest.TestCase):
             "csrf": server.CSRF, "actor_id": self.alice,
             "scope": ["kb:read", "kb:approve"]})
         self.assertEqual(code, 200)
-        self.assertIn("kb_", text)  # shown once; approve scope was filtered out
+        self.assertIn("kb_", text)  # shown once
+        # kb:approve is issuable only when explicitly checked (admin action)
         keys = server.kb.list_keys()
-        self.assertTrue(all("kb:approve" not in k["scopes"] for k in keys))
+        self.assertTrue(any("kb:approve" in k["scopes"] for k in keys))
 
     def test_07_codename_only_actors(self):
         # Ingress registration with codename only (person name omitted)
@@ -883,6 +884,114 @@ class FamilyKBTest(unittest.TestCase):
             code, res = self.api("kb_search", payload, self.key_a)
             self.assertEqual(code, 400, res)
             self.assertIn("400", res["error"])
+
+    def test_15_permission_edit_and_approval_substitution(self):
+        kb = server.kb
+        # a fresh actor + key without kb:approve
+        carol = kb.add_actor("", "agent-approver")
+        key_c = kb.issue_key(carol, ["kb:read", "kb:propose", "kb:report"])
+        code, res = self.api("kb_propose",
+                             {"body_md": "代替承認テスト本文", "reason": "r",
+                              "title": "Substitute approval", "category": "手順",
+                              "summary_1line": "s", "idempotency_key": "t-sub-1"},
+                             self.key_b)
+        pid = res["proposal_id"]
+        # no kb:approve scope -> pending list and approve both 403
+        code, res = self.api("kb_proposals_pending", {}, key_c)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_approve",
+                             {"proposal_id": pid, "reason": "急ぎ"}, key_c)
+        self.assertEqual(code, 403, res)
+        # permission changes over the API are always refused
+        key_row = [k for k in kb.list_keys()
+                   if k["actor_id"] == carol and not k["revoked_at"]][0]
+        for op in ("kb_set_key_scopes", "kb_set_actor_status"):
+            code, res = self.api(op, {"key_id": key_row["id"],
+                                      "actor_id": carol,
+                                      "scopes": ["kb:approve"]}, key_c)
+            self.assertEqual(code, 403, (op, res))
+        # admin grants kb:approve via Ingress permission edit; the same
+        # key works immediately without re-issue
+        code, text = req(self.ing_port, "/actors")
+        self.assertEqual(code, 200)
+        self.assertIn("権限編集", text)
+        self.assertIn("無効化", text)
+        code, text = req(self.ing_port, "/set_key_scopes", form={
+            "csrf": server.CSRF, "operator_id": self.alice,
+            "key_id": key_row["id"],
+            "scope": ["kb:read", "kb:propose", "kb:report", "kb:approve"]})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_proposals_pending", {}, key_c)
+        self.assertEqual(code, 200, res)
+        self.assertTrue(any(p["id"] == pid for p in res["proposals"]))
+        self.assertNotIn("body_md", res["proposals"][0])
+        # reason is mandatory for approve and reject (400 without)
+        code, res = self.api("kb_approve", {"proposal_id": pid}, key_c)
+        self.assertEqual(code, 400, res)
+        code, res = self.api("kb_reject",
+                             {"proposal_id": pid, "reason": "  "}, key_c)
+        self.assertEqual(code, 400, res)
+        # approve with reason -> searchable; history marks substitution
+        code, res = self.api("kb_approve",
+                             {"proposal_id": pid, "reason": "急ぐため代替承認"},
+                             key_c)
+        self.assertEqual(code, 200, res)
+        self.assertFalse(res["self_approved"])
+        code, res = self.api("kb_search", {"query": "Substitute approval"},
+                             self.key_a)
+        self.assertEqual(len(res["results"]), 1)
+        code, res = self.api("kb_activity", {"limit": 50}, self.key_a)
+        self.assertTrue(any("承認代替API" in a["summary"]
+                            and "急ぐため代替承認" in a["summary"]
+                            for a in res["activity"]))
+        self.assertTrue(any("キー権限変更" in a["summary"]
+                            and "kb:approve" in a["summary"]
+                            for a in res["activity"]))
+        # self-approval is marked; secret-warning approval is marked too
+        code, res = self.api("kb_propose",
+                             {"body_md": "自己承認テスト sk-1234567890abcdefghij",
+                              "reason": "r", "title": "Self approval",
+                              "category": "注意", "summary_1line": "s",
+                              "idempotency_key": "t-sub-2"}, key_c)
+        pid2 = res["proposal_id"]
+        self.assertTrue(res["warnings"])
+        code, res = self.api("kb_approve",
+                             {"proposal_id": pid2, "reason": "確認済み"}, key_c)
+        self.assertEqual(code, 200, res)
+        self.assertTrue(res["self_approved"])
+        self.assertTrue(res["secret_warning"])
+        code, res = self.api("kb_activity", {"limit": 50}, self.key_a)
+        self.assertTrue(any("自己承認" in a["summary"]
+                            and "秘密情報警告あり" in a["summary"]
+                            for a in res["activity"]))
+        # scope removal takes effect immediately too
+        code, text = req(self.ing_port, "/set_key_scopes", form={
+            "csrf": server.CSRF, "operator_id": self.alice,
+            "key_id": key_row["id"], "scope": ["kb:read"]})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_proposals_pending", {}, key_c)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_propose",
+                             {"body_md": "x", "reason": "y", "title": "t",
+                              "idempotency_key": "t-sub-3"}, key_c)
+        self.assertEqual(code, 403, res)
+        # disabling the actor makes all of its keys 403; re-enable restores
+        code, text = req(self.ing_port, "/set_actor_status", form={
+            "csrf": server.CSRF, "operator_id": self.alice,
+            "actor_id": carol, "status": "disabled"})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_status", {}, key_c)
+        self.assertEqual(code, 403, res)
+        self.assertIn("無効化", res["error"])
+        code, text = req(self.ing_port, "/set_actor_status", form={
+            "csrf": server.CSRF, "operator_id": self.alice,
+            "actor_id": carol, "status": "active"})
+        self.assertEqual(code, 200, text)
+        code, res = self.api("kb_status", {}, key_c)
+        self.assertEqual(code, 200, res)
+        code, res = self.api("kb_activity", {"limit": 50}, self.key_a)
+        self.assertTrue(any("actor無効化" in a["summary"] for a in res["activity"]))
+        self.assertTrue(any("actor有効化" in a["summary"] for a in res["activity"]))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.9
+
+- Member permission editing in the Ingress UI (admin only): change a
+  key's scopes without re-issuing it (takes effect immediately), and
+  enable/disable an actor (a disabled actor's keys all return 403).
+  Changes are recorded in the activity log. Permission changes are not
+  available over the API.
+- Approval substitution: new `kb:approve` scope, granted explicitly by
+  an admin to one designated key only (never checked by default).
+  `kb_proposals_pending` / `kb_approve` / `kb_reject` are available
+  over the API with that scope (403 without it); a reason is mandatory
+  for both approve and reject, and self-approval and secret-warning
+  approvals are marked in the activity log.
+
 ## 1.0.8
 
 - `kb_search` fixes found by family search testing: an empty or omitted

@@ -3,11 +3,13 @@
 
 Two listeners:
 - API (default 8768): JSON over HTTP, Bearer API key per agent.
-  Scopes kb:read / kb:propose / kb:report. Approval is NOT available here;
-  no kb:approve key is ever issued.
+  Scopes kb:read / kb:propose / kb:report, plus kb:approve which an admin
+  grants explicitly to one designated key (approval substitution).
+  Permission changes are never available here.
 - Ingress UI (default 8099, not published): human approval screen reached
-  only through Home Assistant Ingress (HA login). Actor registration,
-  API key issue/revoke, proposal approve/reject, initial seed bulk import.
+  only through Home Assistant Ingress (HA login). Actor registration and
+  enable/disable, API key issue/revoke and scope editing, proposal
+  approve/reject, initial seed bulk import.
 
 Sync endpoints return 501 until the replica phase.
 Standard library only.
@@ -23,14 +25,17 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from kb import KB, KBError, MAX_ATTACHMENT_BYTES, sha
+from kb import ADDON_VERSION, KB, KBError, MAX_ATTACHMENT_BYTES, sha
 
 DB_PATH = os.environ.get("KB_DB_PATH", "/data/family-kb.db")
 API_PORT = int(os.environ.get("KB_API_PORT", "8768"))
 INGRESS_PORT = int(os.environ.get("KB_INGRESS_PORT", "8099"))
 EXPORT_DIR = os.environ.get("KB_EXPORT_DIR", "/data/export")
 FILES_DIR = os.environ.get("KB_FILES_DIR", "/data/files")
-ISSUABLE_SCOPES = ["kb:read", "kb:propose", "kb:report"]
+ISSUABLE_SCOPES = ["kb:read", "kb:propose", "kb:report", "kb:approve"]
+# Checked by default in the issue form. kb:approve is deliberately left
+# unchecked: granting it is an explicit admin action for one key only.
+DEFAULT_SCOPES = ["kb:read", "kb:propose", "kb:report"]
 
 kb = KB(DB_PATH, files_dir=FILES_DIR)
 kb.init()
@@ -85,7 +90,7 @@ def parse_multipart(body, content_type):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "FamilyKB/1.0.6"
+    server_version = f"FamilyKB/{ADDON_VERSION}"
 
     def log_message(self, fmt, *args):  # never log keys or bodies
         print(f"{self.command} {urlparse(self.path).path} {args[1] if len(args) > 1 else ''}",
@@ -201,9 +206,17 @@ class Handler(BaseHTTPRequestHandler):
             if op in ("kb_project_delete", "kb_project_merge"):
                 raise KBError("403: プロジェクトの削除・統合はHA Ingress画面からのみ"
                               "行えます")
-            if op in ("kb_proposals_pending", "kb_approve", "kb_reject"):
-                raise KBError("403: 承認はHA Ingress画面からのみ行えます。"
-                              "承認用APIキーは発行されません")
+            if op == "kb_proposals_pending":
+                return kb.proposals_pending(key)
+            if op in ("kb_approve", "kb_reject"):
+                # Approval substitution: kb:approve scope required (403
+                # without it), reason mandatory. Normally a human approves
+                # in Ingress; this is for the one designated key only.
+                return kb.decide(key, data.get("proposal_id", ""),
+                                 op == "kb_approve", data.get("reason", ""))
+            if op in ("kb_set_key_scopes", "kb_set_actor_status",
+                      "kb_issue_key", "kb_revoke_key"):
+                raise KBError("403: 権限の変更はHA Ingress画面からのみ行えます")
             if op.startswith("kb_sync_"):
                 raise KBError("501: 同期APIは副ノード実装フェーズまで未実装です")
             raise KBError(f"404: 不明な操作 {op}")
@@ -626,15 +639,59 @@ button,.btn{min-height:2.75rem}}
             if path == "/actors":
                 actors = kb.list_actors()
                 keys = kb.list_keys()
-                arows = "".join(
-                    f"<tr><td><span class='row'>"
-                    f"<span class='avatars'>{self.avatar(a['display_name'])}</span>"
-                    f"{html.escape(a['display_name'])}</span></td>"
-                    f"<td>{self.badge(a['status'], 'active' if a['status'] == 'active' else 'done')}</td></tr>"
-                    for a in actors)
+                operator_opts = self.actor_opts(actors)
+                def operator_field():
+                    return (f"<div class='field'><label>操作者（履歴に記録）</label>"
+                            f"<select name='operator_id'>{operator_opts}</select></div>")
+                arows = ""
+                for a in actors:
+                    disabled = a["status"] != "active"
+                    toggle = (
+                        f"<details style='margin:0'><summary>"
+                        f"{'有効化' if disabled else '無効化'}</summary>"
+                        f"<div class='inner'><p class='hint'>"
+                        + ("このactorのキーが再び使えるようになります。"
+                           if disabled else
+                           "このactorのキーはすべて即座に403になります。")
+                        + f"</p><form method='post' action='set_actor_status'>"
+                        f"<input type='hidden' name='csrf' value='{CSRF}'>"
+                        f"<input type='hidden' name='actor_id' value='{a['id']}'>"
+                        f"<input type='hidden' name='status' "
+                        f"value='{'active' if disabled else 'disabled'}'>"
+                        + operator_field()
+                        + f"<button class='{'secondary' if disabled else 'danger'}'>"
+                        f"{'有効化する' if disabled else '無効化する'}</button>"
+                        f"</form></div></details>")
+                    arows += (
+                        f"<tr><td><span class='row'>"
+                        f"<span class='avatars'>{self.avatar(a['display_name'])}</span>"
+                        f"{html.escape(a['display_name'])}</span></td>"
+                        f"<td>{self.badge(a['status'], 'active' if not disabled else 'done')}</td>"
+                        f"<td>{toggle}</td></tr>")
                 krows = ""
                 for k in keys:
                     revoked = bool(k["revoked_at"])
+                    current = set(k["scopes"].split(","))
+                    if revoked:
+                        edit = ""
+                    else:
+                        checks = "".join(
+                            f"<label class='inline'><input type='checkbox' "
+                            f"name='scope' value='{sc}'"
+                            f"{' checked' if sc in current else ''}>{sc}</label>"
+                            for sc in ISSUABLE_SCOPES)
+                        edit = (
+                            f"<details style='margin:0'><summary>権限編集</summary>"
+                            f"<div class='inner'>"
+                            f"<p class='hint'>再発行なしで即時反映されます。"
+                            f"kb:approve は承認代替用で、指定した1つのキーだけに"
+                            f"付けてください。</p>"
+                            f"<form method='post' action='set_key_scopes'>"
+                            f"<input type='hidden' name='csrf' value='{CSRF}'>"
+                            f"<input type='hidden' name='key_id' value='{k['id']}'>"
+                            f"<div class='field'><label>スコープ</label>{checks}</div>"
+                            + operator_field()
+                            + f"<button>保存</button></form></div></details>")
                     btn = ("" if revoked else
                            f"<details class='danger' style='margin:0'>"
                            f"<summary>失効</summary><div class='inner'>"
@@ -646,7 +703,8 @@ button,.btn{min-height:2.75rem}}
                     krows += (f"<tr><td>{html.escape(k['actor'])}</td>"
                               f"<td>{html.escape(k['scopes'])}</td>"
                               f"<td>{self.badge('失効済み' if revoked else '有効', 'done' if revoked else 'active')}</td>"
-                              f"<td>{html.escape(k['created_at'][:10])}</td><td>{btn}</td></tr>")
+                              f"<td>{html.escape(k['created_at'][:10])}</td>"
+                              f"<td>{edit}{btn}</td></tr>")
                 body = (f"<div class='card'><h2 style='margin-top:0'>actor登録</h2>"
                         f"<p class='sub'>コードネームだけでも登録できます（表示名はコードネームのみ）。"
                         f"人の名前を入れた場合のみ「人／コードネーム」で表示されます。</p>"
@@ -657,20 +715,27 @@ button,.btn{min-height:2.75rem}}
                         f"<div class='field'><label for='person'>人（任意）</label>"
                         f"<input id='person' name='person' autocomplete='off'></div>"
                         f"<button>登録</button></form></div>"
-                        f"<div class='card'><table><tr><th>表示名</th><th>状態</th></tr>"
+                        f"<div class='card'><h2 style='margin-top:0'>actor一覧</h2>"
+                        f"<p class='sub'>無効化すると、そのactorのキーはすべて403になります。"
+                        f"権限の変更はこの画面（管理者）からのみ行えます。</p>"
+                        f"<table><tr><th>表示名</th><th>状態</th><th></th></tr>"
                         f"{arows}</table></div>"
                         f"<div class='card'><h2 style='margin-top:0'>APIキー発行</h2>"
-                        f"<p class='sub'>発行できるのは kb:read / kb:propose / kb:report のみです。"
-                        f"承認用キーは発行しません。キー本体は発行直後の画面に1回だけ表示されます。</p>"
+                        f"<p class='sub'>kb:approve（承認代替）は既定では付きません。"
+                        f"付ける場合は指定した1つのキーだけにしてください。"
+                        f"キー本体は発行直後の画面に1回だけ表示されます。"
+                        f"発行後のスコープ変更は下のキー一覧の「権限編集」でできます。</p>"
                         f"<form method='post' action='issue_key'>"
                         f"<input type='hidden' name='csrf' value='{CSRF}'>"
                         f"<div class='field'><label for='k_actor'>actor</label>"
                         f"<select id='k_actor' name='actor_id'>{self.actor_opts(actors)}</select></div>"
                         f"<div class='field'><label>スコープ</label>"
                         + "".join(f"<label class='inline'><input type='checkbox' name='scope' "
-                                  f"value='{s}' checked>{s}</label>" for s in ISSUABLE_SCOPES)
+                                  f"value='{sc}'{' checked' if sc in DEFAULT_SCOPES else ''}>{sc}</label>"
+                                  for sc in ISSUABLE_SCOPES)
                         + f"</div><button>{self.icon('key')}発行</button></form></div>"
-                        f"<div class='card'><table><tr><th>actor</th><th>スコープ</th><th>状態</th>"
+                        f"<div class='card'><h2 style='margin-top:0'>キー一覧・権限編集</h2>"
+                        f"<table><tr><th>actor</th><th>スコープ</th><th>状態</th>"
                         f"<th>発行日</th><th></th></tr>{krows}</table></div>")
                 return self.send_html(200, self.page("actor・キー", body, active="actors"))
             if path == "/seed":
@@ -975,6 +1040,18 @@ button,.btn{min-height:2.75rem}}
                 if path == "/revoke_key":
                     kb.revoke_key_by_id(one("key_id"))
                     return self.send_html(200, self.page("失効しました", "<div class=\'card\'><a class=\'btn secondary\' href=\'actors\'>戻る</a></div>", toast="失効しました"))
+                if path == "/set_key_scopes":
+                    # Permission editing is Ingress-admin only; no API op.
+                    scopes = [s for s in form.get("scope", []) if s in ISSUABLE_SCOPES]
+                    r = kb.set_key_scopes_as(one("operator_id"), one("key_id"), scopes)
+                    msg = f"権限を変更しました: {r['actor']} → {','.join(r['scopes'])}"
+                    return self.send_html(200, self.page(msg, "<div class=\'card\'><a class=\'btn secondary\' href=\'actors\'>戻る</a></div>", active="actors", toast=msg))
+                if path == "/set_actor_status":
+                    r = kb.set_actor_status_as(one("operator_id"), one("actor_id"),
+                                               one("status"))
+                    msg = ("actorを有効化しました" if r["status"] == "active"
+                           else "actorを無効化しました（キーはすべて403）")
+                    return self.send_html(200, self.page(msg, "<div class=\'card\'><a class=\'btn secondary\' href=\'actors\'>戻る</a></div>", active="actors", toast=msg))
                 if path == "/seed_preview":
                     seed = json.loads(one("seed_json"))
                     seed_hash = sha(json.dumps(seed, ensure_ascii=False, sort_keys=True))
