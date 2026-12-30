@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.3
+
+- Exclusion-based participation: every registered actor is automatically a
+  contributor to every family project (new actors join existing projects,
+  new projects get all actors, seed re-import backfills). Participants are
+  never specified; only exclusions are, per project, by the owner — via
+  `kb_project_upsert` `excluded_actors` (display names/codenames) or the
+  Ingress project screen. Excluded actors get 403 on updates and stay
+  excluded across seed re-imports (a seed `excluded` list, when present,
+  sets them exactly). `kb_project_get` returns `contributors` and
+  `excluded`. Personal-shared projects are unaffected.
+
 ## 1.0.2
 
 - Owner correction: re-importing a seed now updates an existing project's

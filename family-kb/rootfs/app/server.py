@@ -47,7 +47,7 @@ def err_status(msg):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "FamilyKB/1.0.1"
+    server_version = "FamilyKB/1.0.3"
 
     def log_message(self, fmt, *args):  # never log keys or bodies
         print(f"{self.command} {urlparse(self.path).path} {args[1] if len(args) > 1 else ''}",
@@ -132,7 +132,8 @@ class Handler(BaseHTTPRequestHandler):
                     deliverable_url=data.get("deliverable_url"),
                     deliverable_summary=data.get("deliverable_summary"),
                     owner_actor_id=data.get("owner_actor_id"),
-                    owner_display=data.get("owner_display"))
+                    owner_display=data.get("owner_display"),
+                    excluded_actors=data.get("excluded_actors"))
             if op == "kb_activity_add":
                 if not data.get("idempotency_key"):
                     raise KBError("400: idempotency_key が必須です")
@@ -295,19 +296,52 @@ class Handler(BaseHTTPRequestHandler):
                         f"<button>プレビュー</button></form>")
                 return self.send_html(200, self.page("初期投入", body))
             if path == "/projects":
+                actors = kb.list_actors()
+                actor_opts = "".join(
+                    f"<option value='{a['id']}'>{html.escape(a['display_name'])}</option>"
+                    for a in actors)
                 rows = ""
+                forms = ""
                 for p in kb.db.execute(
                         "SELECT p.*, a.display_name AS owner FROM projects p"
                         " JOIN actors a ON a.id=p.owner_actor_id ORDER BY p.scope, p.title"):
+                    excluded = [r["display_name"] for r in kb.db.execute(
+                        "SELECT a.display_name FROM project_contributors c"
+                        " JOIN actors a ON a.id=c.actor_id"
+                        " WHERE c.project_id=? AND c.role='excluded'", (p["id"],))]
                     rows += (f"<tr><td>{html.escape(p['scope'])}</td>"
                              f"<td>{html.escape(p['title'])}</td>"
                              f"<td>{html.escape(p['owner'])}</td>"
                              f"<td>{html.escape(p['status'])}</td>"
                              f"<td>{html.escape(p['current'])}</td>"
                              f"<td>{html.escape(p['next'])}</td>"
-                             f"<td>{html.escape(p['blocker'])}</td></tr>")
-                body = ("<table><tr><th>区分</th><th>プロジェクト</th><th>owner</th>"
-                        f"<th>状態</th><th>現在</th><th>次</th><th>ブロッカー</th></tr>{rows}</table>")
+                             f"<td>{html.escape(p['blocker'])}</td>"
+                             f"<td>{html.escape('、'.join(excluded) or 'なし')}</td></tr>")
+                    if p["scope"] == "family":
+                        excluded_ids = kb._excluded_ids(p["id"])
+                        checks = "".join(
+                            f"<label><input type='checkbox' name='excluded'"
+                            f" value='{a['id']}'"
+                            f"{' checked' if a['id'] in excluded_ids else ''}>"
+                            f"{html.escape(a['display_name'])}</label> "
+                            for a in actors if a["id"] != p["owner_actor_id"])
+                        forms += (
+                            f"<h3>{html.escape(p['title'])}（owner: "
+                            f"{html.escape(p['owner'])}）</h3>"
+                            f"<form method='post' action='project_exclusions'>"
+                            f"<input type='hidden' name='csrf' value='{CSRF}'>"
+                            f"<input type='hidden' name='project_id' value='{p['id']}'>"
+                            f"<label>操作者（ownerのみ） "
+                            f"<select name='actor_id'>{actor_opts}</select></label><br>"
+                            f"除外する参加者: {checks}"
+                            f"<button>除外を設定</button></form>")
+                body = ("<p>家族共通プロジェクトは登録済みactor全員が参加者です。"
+                        "参加者は指定せず、除外するときだけここで指定します"
+                        "（指定・解除はownerのみ）。</p>"
+                        "<table><tr><th>区分</th><th>プロジェクト</th><th>owner</th>"
+                        "<th>状態</th><th>現在</th><th>次</th><th>ブロッカー</th>"
+                        f"<th>除外</th></tr>{rows}</table>"
+                        f"<h2>参加者の除外指定</h2>{forms}")
                 return self.send_html(200, self.page("プロジェクト", body))
             if path == "/activity":
                 rows = ""
@@ -369,6 +403,11 @@ class Handler(BaseHTTPRequestHandler):
                             "チャットやファイルに平文で書かないでください。</p>"
                             f"<pre>{html.escape(key)}</pre><a href='actors'>戻る</a>")
                     return self.send_html(200, self.page("APIキー発行", body))
+                if path == "/project_exclusions":
+                    kb.set_exclusions_as(one("actor_id"), one("project_id"),
+                                         form.get("excluded", []))
+                    return self.send_html(200, self.page("除外を設定しました",
+                                                         "<a href='projects'>戻る</a>"))
                 if path == "/revoke_key":
                     kb.revoke_key_by_id(one("key_id"))
                     return self.send_html(200, self.page("失効しました",

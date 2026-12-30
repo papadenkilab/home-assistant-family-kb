@@ -45,10 +45,17 @@ is ignored.
 | `kb_activity` | kb:read | who did what |
 | `kb_status` | kb:read | counts, pending, stale projects |
 | `kb_propose` | kb:propose | `idempotency_key` required |
-| `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection; `owner_actor_id` / `owner_display` hands ownership over (current owner only) |
+| `kb_project_upsert` | kb:report | `base_revision_no` for conflict detection; `owner_actor_id` / `owner_display` hands ownership over (current owner only); `excluded_actors` sets participation exclusions (owner only) |
 | `kb_activity_add` | kb:report | `idempotency_key` required |
 | `kb_approve` / `kb_reject` / `kb_proposals_pending` | — | always 403; approval is Ingress-only, no approve key is issued |
 | `kb_sync_*` | — | 501 until the replica phase |
+
+Participation is exclusion-based: every registered actor is automatically
+a contributor to every family project, and project updates require the
+owner or a contributor. Only exclusions are specified — per project, by
+the owner, via `excluded_actors` in `kb_project_upsert` or the Ingress
+project screen. Excluded actors get 403 and stay excluded across seed
+re-imports. Personal-shared projects are unaffected.
 
 Keys are stored as SHA-256 hashes only and can be revoked individually in
 the Ingress UI. Issuable scopes are `kb:read`, `kb:propose`, `kb:report`.

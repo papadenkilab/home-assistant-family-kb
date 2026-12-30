@@ -1,5 +1,5 @@
 name: "Family KB"
-version: "1.0.2"
+version: "1.0.3"
 slug: "family_kb"
 description: "Shared family knowledge DB: approved records, project progress and activity history, searched and proposed by each family AI agent with its own API key. Approval happens only in the Ingress UI."
 url: "https://github.com/papadenkilab/home-assistant-family-kb"

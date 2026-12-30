@@ -26,6 +26,9 @@ add-on's Web UI (Home Assistant Ingress), and no approval API key exists.
   (reason required for rejection). Self-approval is recorded as such.
 - **プロジェクト / 作業履歴**: progress and who-did-what views. Family
   projects untouched for 14+ days are listed as needing confirmation.
+  Participation is exclusion-based: every registered actor can update
+  every family project unless the owner excludes them on this screen
+  (exclusions persist across seed re-imports).
 - **JSONエクスポート**: full export. A weekly export is also written to
   `/data/export/` inside the add-on volume.
 

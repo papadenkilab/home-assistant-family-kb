@@ -273,7 +273,8 @@ class FamilyKBTest(unittest.TestCase):
         proj = [p for p in res["projects"] if p["title"] == "Codename project"][0]
         self.assertEqual(proj["owner"], "agent-f")
         code, res = self.api("kb_project_get", {"project_id": proj["id"]}, self.key_a)
-        self.assertEqual([c["display_name"] for c in res["contributors"]], ["agent-e"])
+        self.assertIn("agent-e", [c["display_name"] for c in res["contributors"]])
+        self.assertEqual(res["excluded"], [])
         code, res = self.api("kb_activity", {}, self.key_a)
         acts = [a for a in res["activity"] if a["summary"] == "codename milestone"]
         self.assertEqual([a["actor"] for a in acts], ["agent-f"])
@@ -340,6 +341,8 @@ class FamilyKBTest(unittest.TestCase):
         code, res = self.api("kb_project_upsert",
                              dict(base, owner_display="Bob／agent-b"), self.key_b)
         self.assertEqual(code, 403, res)
+        # every registered actor auto-participates, so agent-h may update
+        # progress but still cannot take ownership over
         code, res = self.api("kb_project_upsert",
                              dict(base, owner_display="agent-h"), key_h)
         self.assertEqual(code, 403, res)
@@ -369,6 +372,143 @@ class FamilyKBTest(unittest.TestCase):
                               "base_revision_no": proj["revision_no"],
                               "owner_display": "agent-a"}, self.key_a)
         self.assertEqual(code, 200, res)
+
+
+    def test_09_exclusion_based_participation(self):
+        kb = server.kb
+        # a new family project: everyone participates without specification
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "c"}, self.key_a)
+        self.assertEqual(code, 200, res)
+        pid, rev = res["project_id"], res["revision_no"]
+        self.assertEqual(res["excluded"], [])
+        code, res = self.api("kb_project_get", {"project_id": pid}, self.key_a)
+        names = [c["display_name"] for c in res["contributors"]]
+        self.assertIn("Alice／agent-a", names)
+        self.assertIn("Bob／agent-b", names)
+        # bob (contributor) can update; only the owner may set exclusions
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "by bob", "project_id": pid,
+                              "base_revision_no": rev}, self.key_b)
+        self.assertEqual(code, 200, res)
+        rev = res["revision_no"]
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "x", "project_id": pid,
+                              "base_revision_no": rev,
+                              "excluded_actors": ["Alice／agent-a"]}, self.key_b)
+        self.assertEqual(code, 403, res)
+        # owner excludes bob by codename; bob then gets 403 on update/activity
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "exclude bob", "project_id": pid,
+                              "base_revision_no": rev,
+                              "excluded_actors": ["agent-b"]}, self.key_a)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["excluded"], ["Bob／agent-b"])
+        rev = res["revision_no"]
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "by bob again", "project_id": pid,
+                              "base_revision_no": rev}, self.key_b)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_activity_add",
+                             {"action": "progress", "summary": "s",
+                              "project_id": pid, "idempotency_key": "t-excl-1"},
+                             self.key_b)
+        self.assertEqual(code, 403, res)
+        code, res = self.api("kb_project_get", {"project_id": pid}, self.key_a)
+        self.assertNotIn("Bob／agent-b",
+                         [c["display_name"] for c in res["contributors"]])
+        self.assertEqual([c["display_name"] for c in res["excluded"]],
+                         ["Bob／agent-b"])
+        # the owner cannot be excluded; unknown names are a 400
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "x", "project_id": pid,
+                              "base_revision_no": rev,
+                              "excluded_actors": ["agent-a"]}, self.key_a)
+        self.assertEqual(code, 400, res)
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "x", "project_id": pid,
+                              "base_revision_no": rev,
+                              "excluded_actors": ["no-such-actor"]}, self.key_a)
+        self.assertEqual(code, 400, res)
+        # seed re-import (no excluded key) must not bring bob back, and a
+        # newly registered actor auto-joins but the exclusion persists
+        seed = {"actors": [{"person_label": "Bob", "agent_label": "agent-b"}],
+                "records": [], "activity": [],
+                "projects": [{"id": "p-excl", "title": "Seed exclusion project",
+                              "scope": "family", "owner_display": "Alice／agent-a",
+                              "current": "c", "next": "n", "blocker": ""}]}
+        kb.import_seed(seed, self.alice, self.alice)
+        code, res = self.api("kb_projects", {"scope": "family"}, self.key_a)
+        seed_pid = [p for p in res["projects"]
+                    if p["title"] == "Seed exclusion project"][0]["id"]
+        code, res = self.api("kb_project_get", {"project_id": seed_pid}, self.key_a)
+        self.assertIn("Bob／agent-b",
+                      [c["display_name"] for c in res["contributors"]])
+        # exclude bob there via the Ingress UI (owner only)
+        code, text = req(self.ing_port, "/project_exclusions", form={
+            "csrf": server.CSRF, "project_id": seed_pid,
+            "actor_id": self.bob, "excluded": [self.bob]})
+        self.assertEqual(code, 403)
+        code, text = req(self.ing_port, "/project_exclusions", form={
+            "csrf": server.CSRF, "project_id": seed_pid,
+            "actor_id": self.alice, "excluded": [self.bob]})
+        self.assertEqual(code, 200)
+        kb.import_seed(seed, self.alice, self.alice)  # re-import: stays excluded
+        agent_i = kb.add_actor("", "agent-i")  # new actor auto-joins family PJs
+        code, res = self.api("kb_project_get", {"project_id": seed_pid}, self.key_a)
+        names = [c["display_name"] for c in res["contributors"]]
+        self.assertNotIn("Bob／agent-b", names)
+        self.assertIn("agent-i", names)
+        self.assertEqual([c["display_name"] for c in res["excluded"]],
+                         ["Bob／agent-b"])
+        # a seed with an explicit excluded list sets it; clearing restores
+        seed2 = json.loads(json.dumps(seed))
+        seed2["projects"][0]["excluded"] = []
+        kb.import_seed(seed2, self.alice, self.alice)
+        code, res = self.api("kb_project_get", {"project_id": seed_pid}, self.key_a)
+        self.assertIn("Bob／agent-b",
+                      [c["display_name"] for c in res["contributors"]])
+        self.assertEqual(res["excluded"], [])
+        # owner clears the API exclusion; bob can update again
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "clear", "project_id": pid,
+                              "base_revision_no": rev,
+                              "excluded_actors": []}, self.key_a)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["excluded"], [])
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Exclusion project", "scope": "family",
+                              "current": "bob back", "project_id": pid,
+                              "base_revision_no": res["revision_no"]}, self.key_b)
+        self.assertEqual(code, 200, res)
+        # personal_shared is out of scope: no auto-participation, no exclusion
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Personal exclusion", "scope": "personal_shared",
+                              "current": "c"}, self.key_a)
+        self.assertEqual(code, 200, res)
+        personal_pid = res["project_id"]
+        code, res = self.api("kb_project_get", {"project_id": personal_pid},
+                             self.key_a)
+        self.assertEqual(res["contributors"], [])
+        code, res = self.api("kb_project_upsert",
+                             {"title": "Personal exclusion",
+                              "scope": "personal_shared", "current": "x",
+                              "project_id": personal_pid, "base_revision_no": 1,
+                              "excluded_actors": ["agent-b"]}, self.key_a)
+        self.assertEqual(code, 400, res)
+        code, res = self.api("kb_activity_add",
+                             {"action": "post", "summary": "deliverable",
+                              "project_id": personal_pid,
+                              "idempotency_key": "t-excl-ps"}, self.key_b)
+        self.assertEqual(code, 403, res)
 
 
 if __name__ == "__main__":

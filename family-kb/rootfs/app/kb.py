@@ -5,6 +5,11 @@ Standard library only. SQLite + FTS5 trigram (LIKE fallback for short terms).
 Actors are a person/agent pair; a codename-only actor (person label empty
 or equal to the agent label) is displayed by its codename alone. The actor
 is always resolved server-side from the API key, never from the request body.
+
+Participation is exclusion-based: every registered actor is automatically a
+contributor to every family project, and only exclusions are specified
+(project_contributors role='excluded', set by the project owner). Project
+updates require the owner or a contributor; excluded actors get 403.
 """
 import argparse, hashlib, json, re, secrets, sqlite3, sys, uuid
 from datetime import datetime, timezone
@@ -109,6 +114,9 @@ class KB:
         self.db.execute(
             "INSERT OR IGNORE INTO actors VALUES(?,?,?,?,?,?)",
             (aid, person, agent, display_name(person, agent), "active", now()))
+        # Exclusion-based participation: a new actor joins every existing
+        # family project (rows with role='excluded' are preserved).
+        self._ensure_actor_projects(aid)
         self.db.commit()
         return aid
 
@@ -167,6 +175,109 @@ class KB:
             self.db.execute("INSERT INTO records_fts VALUES(?,?,?,?,?)",
                             (record_id, row["title"], row["summary_1line"], row["body_md"], row["tags"]))
 
+    # ---------- 参加者（除外指定方式） ----------
+    def _ensure_contributors(self, project_id, added_by):
+        """Materialize contributor rows for a family project.
+
+        Every active actor is a contributor unless an exclusion row
+        (role='excluded') exists; INSERT OR IGNORE keeps exclusions.
+        Returns how many rows were added. No-op for other scopes.
+        """
+        p = self.db.execute("SELECT scope FROM projects WHERE id=?",
+                            (project_id,)).fetchone()
+        if not p or p["scope"] != "family":
+            return 0
+        added = 0
+        for a in self.db.execute(
+                "SELECT id FROM actors WHERE status='active'"):
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO project_contributors VALUES(?,?,?,?,?)",
+                (project_id, a["id"], "contributor", added_by, now()))
+            added += cur.rowcount
+        return added
+
+    def _ensure_actor_projects(self, actor_id):
+        """Add an actor as contributor to every existing family project."""
+        added = 0
+        for p in self.db.execute(
+                "SELECT id FROM projects WHERE scope='family'"):
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO project_contributors VALUES(?,?,?,?,?)",
+                (p["id"], actor_id, "contributor", actor_id, now()))
+            added += cur.rowcount
+        return added
+
+    def _excluded_ids(self, project_id):
+        return {r["actor_id"] for r in self.db.execute(
+            "SELECT actor_id FROM project_contributors"
+            " WHERE project_id=? AND role='excluded'", (project_id,))}
+
+    def _resolve_actor_list(self, refs, field):
+        """Resolve a list of actor ids / display names / codenames to ids."""
+        if refs is None:
+            return None
+        if not isinstance(refs, (list, tuple)):
+            raise KBError(f"400: {field} はリストで指定してください")
+        ids = []
+        for ref in refs:
+            if not isinstance(ref, str) or not ref.strip():
+                raise KBError(f"400: {field} の要素が不正です")
+            ref = ref.strip()
+            row = self.db.execute("SELECT id FROM actors WHERE id=?",
+                                  (ref,)).fetchone()
+            if row:
+                ids.append(row["id"])
+                continue
+            rows = self.db.execute(
+                "SELECT id FROM actors WHERE display_name=? OR agent_label=?"
+                " OR person_label=?", (ref, ref, ref)).fetchall()
+            found = {r["id"] for r in rows}
+            if not found:
+                raise KBError(f"400: {field} のactorが見つかりません: {ref}")
+            if len(found) > 1:
+                raise KBError(f"400: {field} が複数のactorに一致します: {ref}")
+            ids.append(found.pop())
+        return list(dict.fromkeys(ids))
+
+    def _apply_exclusions(self, project_id, excluded_ids, added_by):
+        """Set a family project's exclusions to exactly excluded_ids.
+
+        Excluded actors get role='excluded' (persisted, so seed re-import
+        and auto-participation never bring them back); actors no longer
+        excluded return to contributor. Caller checks owner permission.
+        """
+        for aid in excluded_ids:
+            self.db.execute(
+                "INSERT OR REPLACE INTO project_contributors VALUES(?,?,?,?,?)",
+                (project_id, aid, "excluded", added_by, now()))
+        for aid in self._excluded_ids(project_id) - set(excluded_ids):
+            self.db.execute(
+                "UPDATE project_contributors SET role='contributor',"
+                " added_by=?, added_at=? WHERE project_id=? AND actor_id=?",
+                (added_by, now(), project_id, aid))
+        self._ensure_contributors(project_id, added_by)
+
+    def set_exclusions_as(self, actor_id, project_id, excluded_ids):
+        """Set exclusions from the Ingress UI; only the owner may do this."""
+        p = self.db.execute("SELECT * FROM projects WHERE id=?",
+                            (project_id,)).fetchone()
+        if not p:
+            raise KBError("プロジェクトが見つかりません")
+        if p["scope"] != "family":
+            raise KBError("400: 除外指定は家族共通プロジェクトのみです")
+        if actor_id != p["owner_actor_id"]:
+            raise KBError("403: 除外の指定・解除はownerのみ行えます")
+        if p["owner_actor_id"] in excluded_ids:
+            raise KBError("400: ownerは除外できません")
+        self._apply_exclusions(project_id, excluded_ids, actor_id)
+        names = "、".join(self._actor_display(a) for a in excluded_ids) or "なし"
+        self._activity(actor_id, "correct",
+                       f"参加者除外を設定: {p['title']} 除外={names}", project_id)
+        self._log_change("project", project_id, "upsert",
+                         {"title": p["title"], "excluded_actor_ids": excluded_ids})
+        self.db.commit()
+        return {"project_id": project_id, "excluded_actor_ids": excluded_ids}
+
     def _can_write_project(self, actor_id, project_id):
         p = self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         if not p:
@@ -176,8 +287,21 @@ class KB:
         c = self.db.execute(
             "SELECT role FROM project_contributors WHERE project_id=? AND actor_id=?",
             (project_id, actor_id)).fetchone()
+        if c and c["role"] == "excluded":
+            raise KBError("403: ownerまたは参加者のみ更新できます")
         if c and c["role"] == "contributor":
             return p
+        if p["scope"] == "family":
+            # Exclusion-based default: every registered actor participates,
+            # even in projects created before this rule (row materialized).
+            actor = self.db.execute(
+                "SELECT id FROM actors WHERE id=? AND status='active'",
+                (actor_id,)).fetchone()
+            if actor:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO project_contributors VALUES(?,?,?,?,?)",
+                    (project_id, actor_id, "contributor", actor_id, now()))
+                return p
         raise KBError("403: ownerまたは参加者のみ更新できます")
 
     # ---------- 知識レコード ----------
@@ -334,30 +458,53 @@ class KB:
     def project_upsert(self, key, title, scope, status="active", current="", next_="",
                        blocker="", project_id=None, base_revision_no=None,
                        deliverable_url=None, deliverable_summary=None, owner_actor_id=None,
-                       owner_display=None):
+                       owner_display=None, excluded_actors=None):
         actor = self.auth(key, "kb:report")
         new_owner = self._resolve_actor_ref(owner_actor_id, owner_display)
+        excluded_ids = self._resolve_actor_list(excluded_actors, "excluded_actors")
+        if excluded_ids is not None and scope != "family":
+            raise KBError("400: 除外指定は家族共通プロジェクトのみです")
         if project_id is None:
+            owner = new_owner or actor
+            if excluded_ids is not None:
+                if actor != owner:
+                    raise KBError("403: 除外の指定・解除はownerのみ行えます")
+                if owner in excluded_ids:
+                    raise KBError("400: ownerは除外できません")
             pid = str(uuid.uuid4())
             self.db.execute(
                 "INSERT INTO projects(id,title,scope,owner_actor_id,status,current,next,blocker,"
                 "deliverable_url,deliverable_summary,created_at,updated_by,updated_at)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (pid, title, scope, new_owner or actor, status, current, next_, blocker,
+                (pid, title, scope, owner, status, current, next_, blocker,
                  deliverable_url, deliverable_summary, now(), actor, now()))
+            if scope == "family":
+                # Everyone participates by default; only exclusions are set.
+                if excluded_ids is not None:
+                    self._apply_exclusions(pid, excluded_ids, actor)
+                else:
+                    self._ensure_contributors(pid, actor)
             self._activity(actor, "progress", f"プロジェクト登録: {title}（{scope}）", pid)
             self._log_change("project", pid, "upsert",
                              {"title": title, "scope": scope, "revision_no": 1,
-                              "owner_actor_id": new_owner or actor})
+                              "owner_actor_id": owner,
+                              "excluded_actor_ids": sorted(self._excluded_ids(pid))})
             self.db.commit()
             return {"project_id": pid, "revision_no": 1,
-                    "owner_actor_id": new_owner or actor}
+                    "owner_actor_id": owner,
+                    "excluded": [self._actor_display(a)
+                                 for a in sorted(self._excluded_ids(pid))]}
         p = self._can_write_project(actor, project_id)
         owner_change = new_owner is not None and new_owner != p["owner_actor_id"]
         if owner_change and actor != p["owner_actor_id"]:
             # Contributors may update progress, but only the current owner
             # can hand ownership over (nobody can take a project over).
             raise KBError("403: owner変更は現在のownerのみ行えます")
+        if excluded_ids is not None:
+            if actor != p["owner_actor_id"]:
+                raise KBError("403: 除外の指定・解除はownerのみ行えます")
+            if (new_owner or p["owner_actor_id"]) in excluded_ids:
+                raise KBError("400: ownerは除外できません")
         if base_revision_no is not None and base_revision_no != p["revision_no"]:
             self._activity(actor, "correct",
                            f"進捗競合: {p['title']} base={base_revision_no} current={p['revision_no']}のため未適用",
@@ -372,18 +519,29 @@ class KB:
             (title, scope, status, current, next_, blocker, deliverable_url,
              deliverable_summary, new_owner or p["owner_actor_id"], new_rev, actor, now(),
              project_id))
+        if scope == "family":
+            if excluded_ids is not None:
+                self._apply_exclusions(project_id, excluded_ids, actor)
+            else:
+                self._ensure_contributors(project_id, actor)
         summary = (f"進捗更新: {title} 現在={current} 次={next_}"
                    + (f" ブロッカー={blocker}" if blocker else ""))
         if owner_change:
             summary += (f" owner変更: {self._actor_display(p['owner_actor_id'])}"
                         f"→{self._actor_display(new_owner)}")
+        if excluded_ids is not None:
+            names = "、".join(self._actor_display(a) for a in excluded_ids) or "なし"
+            summary += f" 参加者除外={names}"
         self._activity(actor, "progress", summary, project_id)
         self._log_change("project", project_id, "upsert",
                          {"title": title, "revision_no": new_rev,
-                          "owner_actor_id": new_owner or p["owner_actor_id"]})
+                          "owner_actor_id": new_owner or p["owner_actor_id"],
+                          "excluded_actor_ids": sorted(self._excluded_ids(project_id))})
         self.db.commit()
         return {"project_id": project_id, "revision_no": new_rev,
-                "owner_actor_id": new_owner or p["owner_actor_id"]}
+                "owner_actor_id": new_owner or p["owner_actor_id"],
+                "excluded": [self._actor_display(a)
+                             for a in sorted(self._excluded_ids(project_id))]}
 
     def add_contributor(self, key, project_id, actor_id, role="contributor"):
         actor = self.auth(key, "kb:report")
@@ -551,8 +709,22 @@ class KB:
             "SELECT c.actor_id, c.role, a.display_name FROM project_contributors c"
             " JOIN actors a ON a.id=c.actor_id WHERE c.project_id=?",
             (project_id,)).fetchall()
+        excluded = [dict(r) for r in contribs if r["role"] == "excluded"]
+        if row["scope"] == "family":
+            # Everyone participates unless excluded, even if no row was
+            # materialized yet (projects predating this rule).
+            excluded_ids = {r["actor_id"] for r in excluded}
+            contributors = [
+                {"actor_id": a["id"], "role": "contributor",
+                 "display_name": a["display_name"]}
+                for a in self.db.execute(
+                    "SELECT id, display_name FROM actors"
+                    " WHERE status='active' ORDER BY created_at")
+                if a["id"] not in excluded_ids]
+        else:
+            contributors = [dict(r) for r in contribs if r["role"] == "contributor"]
         return {"project": dict(row), "activity": [dict(r) for r in acts],
-                "contributors": [dict(r) for r in contribs]}
+                "contributors": contributors, "excluded": excluded}
 
     def stale_projects(self, days=14):
         rows = self.db.execute(
@@ -599,7 +771,8 @@ class KB:
                 return actor_by_display[display]
             return None
         counts = {"actors": len(seed.get("actors", [])), "records": 0,
-                  "projects": 0, "activity": 0, "skipped": 0, "owner_updated": 0}
+                  "projects": 0, "activity": 0, "skipped": 0, "owner_updated": 0,
+                  "contributors_added": 0}
         project_ids = {}
         for pr in seed.get("projects", []):
             pid = det("project", pr["id"])
@@ -645,12 +818,27 @@ class KB:
                                   "revision_no": 1, "owner_actor_id": owner,
                                   "seed": True})
                 counts["projects"] += 1
+            # Exclusion-based participation: family projects get every
+            # registered actor as contributor. A seed "excluded" list, when
+            # present, sets the exclusions exactly; when absent, existing
+            # exclusions are preserved (re-import never brings anyone back).
+            # Legacy "contributors" lists are still honored but never
+            # override an exclusion.
+            effective_scope = exists["scope"] if exists else pr.get("scope", "family")
+            if effective_scope == "family":
+                if "excluded" in pr:
+                    excluded_ids = [resolve(d) for d in pr.get("excluded") or []]
+                    self._apply_exclusions(
+                        pid, [i for i in excluded_ids if i], approver_actor_id)
+                counts["contributors_added"] += self._ensure_contributors(
+                    pid, approver_actor_id)
             for disp in pr.get("contributors", []):
                 cid = resolve(disp)
                 if cid:
-                    self.db.execute(
+                    cur = self.db.execute(
                         "INSERT OR IGNORE INTO project_contributors VALUES(?,?,?,?,?)",
                         (pid, cid, "contributor", approver_actor_id, now()))
+                    counts["contributors_added"] += cur.rowcount
         for rec in seed.get("records", []):
             rid = det("record", rec["id"])
             if self.db.execute("SELECT id FROM records WHERE id=?", (rid,)).fetchone():
